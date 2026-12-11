@@ -5,6 +5,7 @@
 
 off / not connected = выключено / не подключено
 {percent}% (last known) = {percent}% (последнее известное)
+Received at {time} = Получено в {time}
 unknown = неизвестно
 charging = заряжается
 asleep = в спящем режиме

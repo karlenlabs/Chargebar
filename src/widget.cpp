@@ -1,4 +1,5 @@
 #include "widget.h"
+#include "personal_profile.h"
 
 #include "i18n.h"
 
@@ -413,7 +414,7 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     if (g_items.empty()) out.push_back({ RenderMask(std::wstring(1, kBatteryUnknown), icons, g_light), fg, 110, 0 });
     for (size_t i = 0; i < g_items.size(); i++) {
         const auto& it = g_items[i];
-        int a = it.dim ? 120 : 255;
+        int a = it.dim ? (it.percent >= 0 ? 200 : 120) : 255;
         Rgb tc = it.low ? red : fg;
         bool mark = it.charging || it.full;  // bolt while charging, green check mark once full
         size_t glyph = out.size();
@@ -656,10 +657,10 @@ void PositionMirror(Mirror& m) {
         ReleaseSRWLockShared(&g_wbLock);
     }
     DWORD offset = 0, sz = sizeof(offset);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WirelessBattery", L"TaskbarOffset", RRF_RT_REG_DWORD, nullptr, &offset, &sz) ==
+    if (RegGetValueW(HKEY_CURRENT_USER, personal_profile::settings, L"TaskbarOffset", RRF_RT_REG_DWORD, nullptr, &offset, &sz) ==
         ERROR_SUCCESS)
         right -= Px((int)offset);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WirelessBattery", L"SecondaryTaskbarOffset", RRF_RT_REG_DWORD, nullptr, &offset, &sz) ==
+    if (RegGetValueW(HKEY_CURRENT_USER, personal_profile::settings, L"SecondaryTaskbarOffset", RRF_RT_REG_DWORD, nullptr, &offset, &sz) ==
         ERROR_SUCCESS)
         right -= Px((int)offset);
     int left = right - m.size.cx - Px(2);
@@ -991,7 +992,7 @@ bool Reposition() {
         ScreenToClient(g_taskbar, &anchor);
         int top = anchor.y - g_size.cy - Px(2);
         DWORD offset = 0, osz = sizeof(offset);
-        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WirelessBattery", L"TaskbarOffset", RRF_RT_REG_DWORD, nullptr, &offset,
+        if (RegGetValueW(HKEY_CURRENT_USER, personal_profile::settings, L"TaskbarOffset", RRF_RT_REG_DWORD, nullptr, &offset,
                          &osz) == ERROR_SUCCESS)
             top -= Px((int)offset);
         top = std::clamp(top, 0, (int)std::max<LONG>(0, client.bottom - g_size.cy));
@@ -1044,7 +1045,7 @@ bool Reposition() {
 
     // Optional user override in DPI-independent pixels (e.g. for custom padding).
     DWORD customOffset = 0, sz = sizeof(customOffset);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\WirelessBattery", L"TaskbarOffset",
+    if (RegGetValueW(HKEY_CURRENT_USER, personal_profile::settings, L"TaskbarOffset",
                      RRF_RT_REG_DWORD, nullptr, &customOffset, &sz) == ERROR_SUCCESS) {
         left -= Px((int)customOffset);
     }

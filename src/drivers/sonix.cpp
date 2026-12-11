@@ -73,6 +73,8 @@ int QueryLevel(HidDev& d) {
 
 std::wstring KeyboardName(const HidColl& c) {
     std::wstring name = HidProduct(c);
+    if (c.vid == 0x05AC && c.pid == 0x024F && name == L"F108Pro Dongle")
+        return L"AULA F108 Pro";
     const std::wstring suffix = L" 2.4G";
     if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
         name.resize(name.size() - suffix.size());

@@ -4,11 +4,15 @@
 #include <dbt.h>
 #include <initguid.h>
 #include <hidclass.h>
+#include <bluetoothapis.h>
+#include <bthdef.h>
 
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <map>
 #include <set>
@@ -22,6 +26,7 @@
 #include "i18n.h"
 #include "json_output.h"
 #include "labels.h"
+#include "personal_profile.h"
 #include "report.h"
 #include "rename_dialog.h"
 #include "widget.h"
@@ -36,6 +41,9 @@ constexpr UINT WM_WIDGET_CLICK = WM_APP + 3;
 constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_WIDGET = 2;
 constexpr UINT_PTR TIMER_ALERT_ICON = 3;
+constexpr UINT_PTR TIMER_BT_REFRESH = 4;
+constexpr UINT_PTR TIMER_BT_RETRY = 5;
+constexpr UINT_PTR TIMER_BT_RADIOS = 6;
 // "Check battery every" choices in seconds; 60 is the default. A poll resets an awake device's sleep timer,
 // so a device only sleeps if its timer is shorter than the interval.
 constexpr DWORD POLL_SECONDS[] = { 30, 60, 120, 300, 600, 900, 1800, 3600 };
@@ -57,11 +65,11 @@ enum DeviceCmd : UINT {
     DEV_ALERT_FIRST = 6, DEV_ALERT_DEFAULT = DEV_ALERT_FIRST + 8, DEV_ALERT_OFF, DEV_STRIDE = 16
 };
 
-const wchar_t* kAppName = L"BatteryHub";
+const wchar_t* kAppName = personal_profile::name;
 const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const wchar_t* kRunValue = L"WirelessBattery";
+const wchar_t* kRunValue = personal_profile::startupValue;
 
-const wchar_t* kSettingsKey = L"Software\\WirelessBattery";
+const wchar_t* kSettingsKey = personal_profile::settings;
 
 HINSTANCE g_inst;
 HWND g_hwnd;
@@ -85,6 +93,7 @@ struct TrayEntry {
     DeviceStatus st;
     int lastPct = -1;        // last known percentage, kept while the device sleeps
     ULONGLONG lastSeen = 0;
+    SYSTEMTIME lastReading{};
     bool added = false;
     bool lowWarned = false;
     std::wstring iconSig;    // what the current icon shows, to avoid needless redraws
@@ -95,6 +104,82 @@ std::map<std::wstring, bool> g_alertLatches;  // survive transient removal of a 
 bool g_alertIconAdded = false;  // short-lived tray icon for widget-mode notifications
 bool g_placeholder = false;
 HICON g_placeholderIcon = nullptr;
+
+struct RadioNotification {
+    HANDLE radio;
+    HDEVNOTIFY registration;
+};
+std::vector<RadioNotification> g_radioNotifications;
+
+void CloseRadioNotification(const RadioNotification& radio) {
+    UnregisterDeviceNotification(radio.registration);
+    CloseHandle(radio.radio);
+}
+
+void WatchBluetoothRadios(HWND window) {
+    for (const auto& radio : g_radioNotifications) CloseRadioNotification(radio);
+    g_radioNotifications.clear();
+
+    BLUETOOTH_FIND_RADIO_PARAMS params{sizeof(params)};
+    HANDLE radio = nullptr;
+    HBLUETOOTH_RADIO_FIND search = BluetoothFindFirstRadio(&params, &radio);
+    if (!search) return;
+    do {
+        DEV_BROADCAST_HANDLE filter{};
+        filter.dbch_size = sizeof(filter);
+        filter.dbch_devicetype = DBT_DEVTYP_HANDLE;
+        filter.dbch_handle = radio;
+        HDEVNOTIFY registration = RegisterDeviceNotificationW(window, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+        if (registration) g_radioNotifications.push_back({radio, registration});
+        else CloseHandle(radio);
+    } while (BluetoothFindNextRadio(search, &radio));
+    BluetoothFindRadioClose(search);
+}
+
+bool IsBluetoothLinkChange(const DEV_BROADCAST_HANDLE& event) {
+    constexpr size_t dataOffset = offsetof(DEV_BROADCAST_HANDLE, dbch_data);
+    if (event.dbch_size < dataOffset) return false;
+    size_t length = event.dbch_size - dataOffset;
+    if (event.dbch_eventguid == GUID_BLUETOOTH_HCI_EVENT && length >= sizeof(BTH_HCI_EVENT_INFO)) {
+        BTH_HCI_EVENT_INFO data;
+        std::memcpy(&data, event.dbch_data, sizeof(data));
+        // MinGW and older Windows SDKs expose the legacy spelling.
+        return data.connectionType == HCI_CONNNECTION_TYPE_ACL;
+    }
+    if (event.dbch_eventguid == GUID_BLUETOOTH_RADIO_IN_RANGE && length >= sizeof(BTH_RADIO_IN_RANGE)) {
+        BTH_RADIO_IN_RANGE data;
+        std::memcpy(&data, event.dbch_data, sizeof(data));
+        return (data.deviceInfo.flags ^ data.previousDeviceFlags) & (BDIF_CONNECTED | BDIF_LE_CONNECTED);
+    }
+    return false;
+}
+
+void OnBluetoothDeviceChange(HWND window, WPARAM change, const DEV_BROADCAST_HDR* event) {
+    if (!event || event->dbch_size < sizeof(*event)) return;
+    if (event->dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE &&
+        event->dbch_size >= offsetof(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name)) {
+        const auto& device = *reinterpret_cast<const DEV_BROADCAST_DEVICEINTERFACE_W*>(event);
+        if (device.dbcc_classguid == GUID_BTHPORT_DEVICE_INTERFACE &&
+            (change == DBT_DEVICEARRIVAL || change == DBT_DEVICEREMOVECOMPLETE))
+            SetTimer(window, TIMER_BT_RADIOS, 500, nullptr);
+        return;
+    }
+    if (event->dbch_devicetype != DBT_DEVTYP_HANDLE ||
+        event->dbch_size < offsetof(DEV_BROADCAST_HANDLE, dbch_eventguid)) return;
+    const auto& handle = *reinterpret_cast<const DEV_BROADCAST_HANDLE*>(event);
+    auto radio = std::find_if(g_radioNotifications.begin(), g_radioNotifications.end(),
+        [&](const RadioNotification& item) { return item.registration == handle.dbch_hdevnotify; });
+    if (radio == g_radioNotifications.end()) return;
+    if (change == DBT_DEVICEQUERYREMOVE || change == DBT_DEVICEREMOVECOMPLETE) {
+        CloseRadioNotification(*radio);
+        g_radioNotifications.erase(radio);
+        SetTimer(window, TIMER_BT_RADIOS, 500, nullptr);
+    } else if (change == DBT_CUSTOMEVENT && IsBluetoothLinkChange(handle)) {
+        // Windows may update the connection property after delivering the radio event.
+        SetTimer(window, TIMER_BT_REFRESH, 600, nullptr);
+        SetTimer(window, TIMER_BT_RETRY, 2500, nullptr);
+    }
+}
 
 // User-supplied names are presentation-only, keyed by stable DeviceStatus.key.
 // Driver identity, HID polling, brand detection and device diagnostics are unchanged.
@@ -381,7 +466,7 @@ HICON RenderIcon(const std::wstring& text, int barPct, Rgb textColor, Rgb barCol
     HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &ibits, nullptr, 0);
     auto* ip = static_cast<DWORD*>(ibits);
     memset(ip, 0, (size_t)S * S * 4);
-    const int alphaScale = dim ? 140 : 255;
+    const int alphaScale = dim ? (barPct >= 0 ? 200 : 140) : 255;
     auto put = [&](int x, int y, Rgb c, int a) {
         if (x < 0 || y < 0 || x >= S || y >= S || a <= 0) return;
         a = a * alphaScale / 255;
@@ -458,6 +543,17 @@ std::wstring StatusText(const TrayEntry& e) {
     else if (s.charging) t += std::wstring(L", ") + T(L"charging");
     if (s.asleep) t += std::wstring(L", ") + T(L"asleep");
     return t;
+}
+
+std::wstring DeviceTooltip(const TrayEntry& e) {
+    std::wstring tip = DisplayName(e) + L": " + StatusText(e);
+    if (!e.st.via.empty()) tip += L" · " + std::wstring(T(e.st.via));
+    if (e.lastReading.wYear != 0) {
+        wchar_t time[40];
+        if (GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &e.lastReading, nullptr, time, ARRAYSIZE(time)))
+            tip += L" · " + TF(L"Received at {time}", {{L"time", time}});
+    }
+    return tip;
 }
 
 void TrayCall(DWORD msg, UINT uid, HICON icon, const std::wstring& tip, const wchar_t* infoTitle = nullptr,
@@ -544,7 +640,7 @@ void ApplyEntry(TrayEntry& e) {
                              : RenderIcon(L"\u00D7", -1, Foreground(), Foreground(), true);
         e.iconSig = sig;
     }
-    std::wstring tip = DisplayName(e) + L"\n" + StatusText(e);
+    std::wstring tip = DeviceTooltip(e);
 
     TrayCall(e.added ? NIM_MODIFY : NIM_ADD, e.uid, e.icon, tip);
     e.added = true;
@@ -609,7 +705,7 @@ void UpdateWidget() {
         it.accent = AccentFor(e->st);
         items.push_back(it);
         if (!tip.empty()) tip += L"\n";
-        tip += DisplayName(*e) + L": " + StatusText(*e);
+        tip += DeviceTooltip(*e);
     }
     if (tip.empty()) tip = std::wstring(L"BatteryHub: ") + T(L"No devices with battery info found");
     widget::SetItems(items, tip);
@@ -621,7 +717,10 @@ void OnResults(std::vector<DeviceStatus>& results) {
         auto& e = g_entries[s.key];
         if (!e.uid) e.uid = StableId(s.key);
         e.st = s;
-        if (s.percent >= 0) e.lastPct = s.percent;
+        if (s.percent >= 0) {
+            e.lastPct = s.percent;
+            if (s.connected && !s.asleep) GetLocalTime(&e.lastReading);
+        }
         e.lastSeen = GetTickCount64();
         seen[s.key] = true;
         // Evaluate even in widget mode: ApplyEntry only manages tray icons.
@@ -1096,6 +1195,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp) DestroyWindow(h);
             return 0;
         case WM_DEVICECHANGE:
+            OnBluetoothDeviceChange(h, wp, reinterpret_cast<const DEV_BROADCAST_HDR*>(lp));
             if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE) RefreshSoon(2500);
             return TRUE;
         case WM_POWERBROADCAST:
@@ -1103,6 +1203,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         case WM_TIMER:
             if (wp == TIMER_DEBOUNCE) { KillTimer(h, TIMER_DEBOUNCE); SetEvent(g_refreshEvt); }
+            if (wp == TIMER_BT_REFRESH || wp == TIMER_BT_RETRY) { KillTimer(h, wp); SetEvent(g_refreshEvt); }
+            if (wp == TIMER_BT_RADIOS) { KillTimer(h, wp); WatchBluetoothRadios(h); SetEvent(g_refreshEvt); }
             if (wp == TIMER_WIDGET) { Reconcile(); updates::Tick(h); }
             if (wp == TIMER_ALERT_ICON) {
                 KillTimer(h, TIMER_ALERT_ICON);
@@ -1243,7 +1345,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         return 0;
     }
     if (cmdLine && wcsstr(cmdLine, L"--quit")) {  // used by the installer before upgrading/uninstalling
-        if (HWND w = FindWindowW(L"WirelessBatteryWnd", nullptr)) {
+        if (HWND w = FindWindowW(personal_profile::windowClass, nullptr)) {
             DWORD pid = 0;
             GetWindowThreadProcessId(w, &pid);
             HANDLE running = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
@@ -1258,9 +1360,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_inst = inst;
     g_demo = cmdLine && wcsstr(cmdLine, L"--demo");
 
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\WirelessBatteryTray");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, personal_profile::mutex);
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
-    updates::Initialize();
 
     g_lightTaskbar = ReadLightTaskbar();
     ApplyMenuTheme(g_lightTaskbar);
@@ -1269,7 +1370,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
-    wc.lpszClassName = L"WirelessBatteryWnd";
+    wc.lpszClassName = personal_profile::windowClass;
     RegisterClassExW(&wc);
     // A hidden top-level window (not message-only) so it receives the TaskbarCreated broadcast.
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, kAppName, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
@@ -1279,6 +1380,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
     filter.dbcc_classguid = GUID_DEVINTERFACE_HID;
     HDEVNOTIFY notify = RegisterDeviceNotificationW(g_hwnd, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+    HDEVNOTIFY radioInterfaceNotify = nullptr;
+    if (!g_demo) {
+        filter.dbcc_classguid = GUID_BTHPORT_DEVICE_INTERFACE;
+        radioInterfaceNotify = RegisterDeviceNotificationW(g_hwnd, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+        WatchBluetoothRadios(g_hwnd);
+    }
 
     g_refreshEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_stopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1315,6 +1422,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     // drain results posted after shutdown started
     while (PeekMessageW(&m, nullptr, WM_RESULTS, WM_RESULTS, PM_REMOVE)) delete reinterpret_cast<std::vector<DeviceStatus>*>(m.lParam);
     if (notify) UnregisterDeviceNotification(notify);
+    if (radioInterfaceNotify) UnregisterDeviceNotification(radioInterfaceNotify);
+    for (const auto& radio : g_radioNotifications) CloseRadioNotification(radio);
     if (g_worker) CloseHandle(g_worker);
     ReleaseMutex(mutex);
     return 0;

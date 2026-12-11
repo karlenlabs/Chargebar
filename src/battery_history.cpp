@@ -2,6 +2,7 @@
 #include "history_model.h"
 #include "runtime_estimate.h"
 #include "i18n.h"
+#include "personal_profile.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -32,7 +33,7 @@ std::wstring HistoryPath() {
     wchar_t appdata[MAX_PATH] = {};
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", appdata, MAX_PATH);
     if (!n || n >= MAX_PATH) return {};
-    std::wstring folder = std::wstring(appdata) + L"\\WirelessBattery";
+    std::wstring folder = std::wstring(appdata) + personal_profile::folder;
     if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return {};
     return folder + L"\\battery_history.tsv";
 }

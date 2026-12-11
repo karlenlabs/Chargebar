@@ -1,5 +1,6 @@
 // UI translations from plain text files. See i18n.h.
 #include "i18n.h"
+#include "personal_profile.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -12,7 +13,7 @@
 
 namespace {
 
-const wchar_t kSettingsKey[] = L"Software\\WirelessBattery";
+const wchar_t* kSettingsKey = personal_profile::settings;
 
 // One language: its built-in text and/or a user's file (whose phrases win), parsed only when chosen.
 struct Source {
@@ -119,7 +120,7 @@ void LoadBuiltIn() {
 std::wstring UserFolder() {
     wchar_t path[MAX_PATH] = {};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, path))) return L"";
-    return std::wstring(path) + L"\\WirelessBattery\\lang";
+    return std::wstring(path) + personal_profile::folder + L"\\lang";
 }
 
 void LoadFolder(const std::wstring& dir) {
