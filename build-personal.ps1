@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.2.3',
+    [string]$Version = '1.3.0',
     [ValidateRange(1, 64)]
     [int]$Jobs = 8
 )
@@ -33,8 +33,10 @@ try {
     )
     & $make @makeArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "BatteryHub build failed with exit code $LASTEXITCODE."
+        throw "Chargebar build failed with exit code $LASTEXITCODE."
     }
+    # The Makefile (shared with the original BatteryHub) links BatteryHub.exe; ship it as Chargebar.exe.
+    Move-Item -LiteralPath (Join-Path $PSScriptRoot 'BatteryHub.exe') -Destination (Join-Path $PSScriptRoot 'Chargebar.exe') -Force
 }
 finally {
     Pop-Location

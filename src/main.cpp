@@ -470,6 +470,21 @@ bool AutostartEnabled() {
     return _wcsicmp(buf, (L"\"" + ExePath() + L"\"").c_str()) == 0;
 }
 
+// After the exe is renamed (BatteryHub.exe -> Chargebar.exe) the startup entry still points at the old
+// file in the same folder: point it at this exe so "Start with Windows" keeps working.
+void FixAutostartPath() {
+    wchar_t buf[MAX_PATH * 2];
+    DWORD sz = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, buf, &sz) != ERROR_SUCCESS) return;
+    std::wstring stored = buf, current = ExePath();
+    if (stored.size() >= 2 && stored.front() == L'"' && stored.back() == L'"') stored = stored.substr(1, stored.size() - 2);
+    if (_wcsicmp(stored.c_str(), current.c_str()) == 0) return;
+    auto folder = [](const std::wstring& p) { size_t s = p.find_last_of(L"\\/"); return s == std::wstring::npos ? std::wstring() : p.substr(0, s); };
+    if (_wcsicmp(folder(stored).c_str(), folder(current).c_str()) != 0) return;  // another copy elsewhere: leave it
+    std::wstring v = L"\"" + current + L"\"";
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+}
+
 void SetAutostart(bool on) {
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
@@ -1517,7 +1532,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine && wcsstr(cmdLine, L"--json")) return ListJson();
     if (cmdLine && wcsstr(cmdLine, L"--help")) {
         MessageBoxW(nullptr,
-                    L"BatteryHub Personal options:\n\n"
+                    L"Chargebar options:\n\n"
                     L"--list   Print devices and battery levels\n"
                     L"--json   Print a JSON array of devices and battery levels\n"
                     L"--dump   Print every HID collection and device\n"
@@ -1563,7 +1578,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, personal_profile::mutex);
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
-    if (!g_demo) ImportLegacyData();
+    if (!g_demo) {
+        ImportLegacyData();
+        FixAutostartPath();
+    }
 
     g_lightTaskbar = ReadLightTaskbar();
     ApplyMenuTheme(g_lightTaskbar);

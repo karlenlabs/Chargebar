@@ -1,4 +1,4 @@
-; Inno Setup script for BatteryHub Personal, a personal build of BatteryHub (https://jrsoftware.org/isinfo.php).
+; Inno Setup script for Chargebar, a fork of BatteryHub (https://jrsoftware.org/isinfo.php).
 ; Per-user install by default: no administrator rights needed, installs to %LOCALAPPDATA%\Programs.
 ; Setup also offers "Install for all users" (Program Files, needs administrator rights).
 ; Build with installer\build-installer.ps1 (or: ISCC /DAppVersion=1.2.3 installer\BatteryHub.iss).
@@ -11,11 +11,11 @@
 [Setup]
 ; Own AppId, so this never installs over or uninstalls the original BatteryHub.
 AppId={{507DC1FD-28F4-449D-AD8A-D0003237C965}
-AppName=BatteryHub Personal
+AppName=Chargebar
 AppVersion={#AppVersion}
-AppVerName=BatteryHub Personal {#AppVersion}
+AppVerName=Chargebar {#AppVersion}
 AppPublisher=BatteryHub contributors
-DefaultDirName={autopf}\BatteryHub Personal
+DefaultDirName={autopf}\Chargebar
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=lowest
@@ -24,20 +24,20 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#Root}\dist
-OutputBaseFilename=BatteryHub-Personal-Setup-{#AppVersion}
+OutputBaseFilename=Chargebar-Setup-{#AppVersion}
 SetupIconFile={#Root}\res\app.ico
-UninstallDisplayIcon={app}\BatteryHub.exe
-UninstallDisplayName=BatteryHub Personal
+UninstallDisplayIcon={app}\Chargebar.exe
+UninstallDisplayName=Chargebar
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
 
 [Tasks]
-Name: "autostart"; Description: "Start BatteryHub Personal when I sign in to Windows"
+Name: "autostart"; Description: "Start Chargebar when I sign in to Windows"
 
 [Files]
-Source: "{#Root}\BatteryHub.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\Chargebar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\third_party\headsetcontrol\headsetcontrol.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "{#Root}\installer\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -48,14 +48,14 @@ Type: files; Name: "{app}\WirelessBattery.exe"
 Type: files; Name: "{autoprograms}\Wireless Battery.lnk"
 
 [Icons]
-Name: "{autoprograms}\BatteryHub Personal"; Filename: "{app}\BatteryHub.exe"
+Name: "{autoprograms}\Chargebar"; Filename: "{app}\Chargebar.exe"
 
 [Run]
-Filename: "{app}\BatteryHub.exe"; Description: "Start BatteryHub Personal now"; Flags: nowait postinstall skipifsilent; Check: not IsUpdate
+Filename: "{app}\Chargebar.exe"; Description: "Start Chargebar now"; Flags: nowait postinstall skipifsilent; Check: not IsUpdate
 Filename: "https://ko-fi.com/krisgfx"; Description: "Enjoying BatteryHub? Support it on Ko-fi"; Flags: shellexec postinstall unchecked skipifsilent nowait runasoriginaluser
 
 [UninstallRun]
-Filename: "{app}\BatteryHub.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitApp"
+Filename: "{app}\Chargebar.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitApp"
 
 [Code]
 const
@@ -73,8 +73,8 @@ var
   Code: Integer;
 begin
   Result := True;
-  if FileExists(ExpandConstant('{app}\BatteryHub.exe')) then
-    Result := Exec(ExpandConstant('{app}\BatteryHub.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0)
+  if FileExists(ExpandConstant('{app}\Chargebar.exe')) then
+    Result := Exec(ExpandConstant('{app}\Chargebar.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0)
   else if FileExists(ExpandConstant('{app}\WirelessBattery.exe')) then  { upgrading from before the rename }
     Result := Exec(ExpandConstant('{app}\WirelessBattery.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
@@ -83,12 +83,12 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if IsUpdate() and not QuitRunningApp() then
-    Result := 'BatteryHub Personal could not close. Close it and try updating again.';
+    Result := 'Chargebar could not close. Close it and try updating again.';
 end;
 
 function InstalledRunValue(): String;
 begin
-  Result := '"' + ExpandConstant('{app}\BatteryHub.exe') + '"';
+  Result := '"' + ExpandConstant('{app}\Chargebar.exe') + '"';
 end;
 
 { The startup entry of this copy before the rename (Wireless Battery, before 1.1.0). The value name
@@ -109,7 +109,7 @@ begin
     RegDeleteValue(HKCU, RunKey, RunValue);
 end;
 
-{ An entry that still starts the old exe of this copy now starts BatteryHub.exe (also on silent updates). }
+{ An entry that still starts the old exe of this copy now starts Chargebar.exe (also on silent updates). }
 procedure MigrateAutostart();
 var
   Value: String;

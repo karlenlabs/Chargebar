@@ -1,12 +1,12 @@
-# BatteryHub Personal
+# Chargebar
 
 Заряд беспроводной мыши, клавиатуры и наушников прямо на панели задач Windows.
 
-**Это форк.** BatteryHub Personal — моя доработка open-source утилиты [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) от [krisgfx9](https://github.com/krisgfx9). Поддержка сотни с лишним устройств, драйверы и основа программы — работа автора оригинала и его контрибьюторов. Я менял интерфейс, уведомления и логику отображения. Если утилита вам полезна, поддержите и оригинальный проект.
+**Это форк.** Chargebar — моя доработка open-source утилиты [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) от [krisgfx9](https://github.com/krisgfx9). Поддержка сотни с лишним устройств, драйверы и основа программы — работа автора оригинала и его контрибьюторов. Я менял интерфейс, уведомления и логику отображения. Если утилита вам полезна, поддержите и оригинальный проект.
 
 Исходное описание BatteryHub со списком устройств и инструкциями: [README.upstream.md](README.upstream.md).
 
-*English: a personal fork of [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) with a reworked taskbar widget, a device flyout and smarter notifications. All device support comes from the original project.*
+*English: Chargebar is a fork of [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) with a reworked taskbar widget, a device flyout and smarter notifications. All device support comes from the original project.*
 
 ## Чем отличается от оригинала
 
@@ -33,7 +33,7 @@
 
 ## Скачать
 
-Готовая сборка лежит в разделе [Releases](../../releases): распакуйте архив и запустите `BatteryHub.exe`. Программа не подписана, поэтому Windows SmartScreen может предупредить при первом запуске.
+Готовая сборка лежит в разделе [Releases](../../releases): распакуйте архив и запустите `Chargebar.exe`. Программа не подписана, поэтому Windows SmartScreen может предупредить при первом запуске.
 
 ## Сборка
 
