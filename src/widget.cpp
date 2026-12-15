@@ -7,6 +7,10 @@
 #include <uiautomation.h>
 #include <algorithm>
 #include <climits>
+#include <cmath>
+#include <map>
+
+#include "shapes.h"
 
 namespace {
 
@@ -259,6 +263,142 @@ constexpr wchar_t kBolt = 0xE945;            // LightningBolt
 constexpr wchar_t kCheck = 0xE73E;           // CheckMark, in place of the bolt once fully charged
 constexpr wchar_t kBatteryUnknown = 0xE996;  // shown when there is nothing to display
 
+// ---- animation (personal build) ---------------------------------------------------------------------
+// Everything is driven by timestamps: a frame only asks "how far along is each transition now", so the
+// primary strip and the mirrors always agree. Animations run only on events (a level change, sleep, a low
+// level, a device coming or going) plus a slow breathing loop while something charges, and are skipped
+// entirely when Windows' "Animation effects" setting is off.
+constexpr UINT_PTR kAnimTimer = 77;
+constexpr int kRollMs = 300, kSleepMs = 400, kAppearMs = 450, kLowCycleMs = 1200, kLowCycles = 3;
+constexpr int kBreathMs = 2000, kShimmerMs = 2200;
+
+struct DevAnim {
+    int pct = -1;
+    std::wstring text;
+    ULONGLONG rollStart = 0;
+    int rollDir = 0;             // +1: the new number rises from below, -1: drops from above
+    bool asleep = false;
+    double sleepFrom = 0;
+    ULONGLONG sleepStart = 0;    // 0 = settled at its target
+    bool low = false;
+    ULONGLONG lowStart = 0;
+    ULONGLONG appearStart = 0;
+};
+std::map<std::wstring, DevAnim> g_anim;
+struct Ghost {                   // a device that just left, fading out where it was
+    WidgetItem item;
+    size_t index;
+    ULONGLONG start;
+};
+std::vector<Ghost> g_ghosts;
+UINT g_animInterval = 0;         // current frame timer period, 0 = stopped
+
+bool AnimationsOn() {
+    BOOL on = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+    return on != FALSE;
+}
+
+double Progress(ULONGLONG start, ULONGLONG now, int ms) {
+    if (!start) return 1.0;
+    return std::clamp((double)(now - start) / ms, 0.0, 1.0);
+}
+
+double SleepMix(const DevAnim& a, ULONGLONG now) {
+    const double target = a.asleep ? 1.0 : 0.0;
+    if (!a.sleepStart) return target;
+    return a.sleepFrom + (target - a.sleepFrom) * shapes::EaseOut(Progress(a.sleepStart, now, kSleepMs));
+}
+
+// Compares the new list with the shown one and starts the matching transitions.
+void UpdateAnimations(const std::vector<WidgetItem>& items) {
+    const ULONGLONG now = GetTickCount64();
+    const bool motion = AnimationsOn();
+    for (size_t i = 0; i < g_items.size(); i++) {
+        const auto& old = g_items[i];
+        if (old.key.empty()) continue;
+        bool stays = std::any_of(items.begin(), items.end(), [&](const WidgetItem& n) { return n.key == old.key; });
+        if (stays) continue;
+        if (motion) g_ghosts.push_back({ old, i, now });
+        else g_anim.erase(old.key);
+    }
+    for (const auto& it : items) {
+        if (it.key.empty()) continue;
+        g_ghosts.erase(std::remove_if(g_ghosts.begin(), g_ghosts.end(), [&](const Ghost& g) { return g.item.key == it.key; }),
+                       g_ghosts.end());
+        const bool asleep = it.dim && it.percent >= 0;
+        auto found = g_anim.find(it.key);
+        if (found == g_anim.end()) {
+            DevAnim a;
+            a.pct = it.percent;
+            a.text = it.text;
+            a.asleep = asleep;
+            a.sleepFrom = asleep ? 1.0 : 0.0;
+            a.low = it.low;
+            if (motion) {
+                a.appearStart = now;
+                if (it.low && it.alertOn) a.lowStart = now;
+            }
+            g_anim[it.key] = a;
+            continue;
+        }
+        DevAnim& a = found->second;
+        if (motion && it.percent >= 0 && a.pct >= 0 && (it.percent != a.pct || it.text != a.text)) {
+            a.rollStart = now;
+            a.rollDir = it.percent >= a.pct ? 1 : -1;
+        }
+        a.pct = it.percent;
+        a.text = it.text;
+        if (asleep != a.asleep) {
+            a.sleepFrom = SleepMix(a, now);
+            a.asleep = asleep;
+            a.sleepStart = motion ? now : 0;
+        }
+        if (it.low && !a.low && it.alertOn && motion) a.lowStart = now;
+        a.low = it.low;
+    }
+}
+
+// What to draw this frame: the current devices plus the ones fading out, each with its fade (0..1).
+struct Drawn {
+    WidgetItem item;
+    double fade;
+};
+std::vector<Drawn> DrawnItems(ULONGLONG now, bool motion) {
+    std::vector<Drawn> out;
+    for (const auto& it : g_items) {
+        double fade = 1.0;
+        auto a = g_anim.find(it.key);
+        if (motion && a != g_anim.end()) fade = shapes::EaseOut(Progress(a->second.appearStart, now, kAppearMs));
+        out.push_back({ it, fade });
+    }
+    for (const auto& g : g_ghosts) {
+        double fade = motion ? 1.0 - shapes::EaseOut(Progress(g.start, now, kAppearMs)) : 0.0;
+        if (fade <= 0) continue;
+        out.insert(out.begin() + std::min(g.index, out.size()), Drawn{ g.item, fade });
+    }
+    return out;
+}
+
+// Frame period needed right now: 33 ms during transitions, 66 ms for the charging loop, 0 for none.
+UINT FrameInterval(ULONGLONG now) {
+    if (!AnimationsOn()) return 0;
+    if (!g_ghosts.empty()) return 33;
+    for (const auto& [key, a] : g_anim) {
+        if (a.rollStart && now - a.rollStart < (ULONGLONG)kRollMs) return 33;
+        if (a.sleepStart && now - a.sleepStart < (ULONGLONG)kSleepMs) return 33;
+        if (a.appearStart && now - a.appearStart < (ULONGLONG)kAppearMs) return 33;
+        if (a.lowStart && now - a.lowStart < (ULONGLONG)(kLowCycleMs * kLowCycles)) return 33;
+    }
+    for (const auto& it : g_items)
+        if (it.charging && !it.full && it.percent >= 0) return 66;
+    return 0;
+}
+
+// ---- cached fonts and text masks ---------------------------------------------------------------------
+// Animation frames redraw the strip many times a second; text masks are rendered once per text, font,
+// DPI and theme and reused.
+
 // Creates a font, falling back when the preferred face is not installed (GDI would silently substitute).
 HFONT MakeFont(int px, int weight, const wchar_t* face, const wchar_t* fallback, int fallbackPx = 0) {
     for (const wchar_t* f : { face, fallback }) {
@@ -323,7 +463,35 @@ Mask RenderMask(const std::wstring& s, HFONT font, bool darkOnLight) {
     return m;
 }
 
+std::map<std::wstring, HFONT> g_fonts;
+std::map<std::wstring, Mask> g_masks;
+
+HFONT CachedFont(int px, int weight, const wchar_t* face, const wchar_t* fallback, int fallbackPx = 0) {
+    std::wstring key = std::to_wstring(px) + L"|" + std::to_wstring(weight) + L"|" + face + L"|" + std::to_wstring(fallbackPx);
+    auto f = g_fonts.find(key);
+    if (f != g_fonts.end()) return f->second;
+    if (g_fonts.size() > 24) {
+        for (auto& [k, h] : g_fonts) DeleteObject(h);
+        g_fonts.clear();
+    }
+    HFONT h = MakeFont(px, weight, face, fallback, fallbackPx);
+    g_fonts[key] = h;
+    return h;
+}
+
+// fontKey must name the font (size included): the HFONT handle itself can be reused for another font.
+const Mask& TextMask(const std::wstring& text, HFONT font, const std::wstring& fontKey) {
+    std::wstring key = fontKey + L"|" + (g_light ? L"l" : L"d") + L"|" + text;
+    auto m = g_masks.find(key);
+    if (m != g_masks.end()) return m->second;
+    return g_masks[key] = RenderMask(text, font, g_light);
+}
+
 struct Rgb { int r, g, b; };
+Rgb MixRgb(Rgb a, Rgb b, double t) {
+    shapes::Color c = shapes::Mix({ a.r, a.g, a.b }, { b.r, b.g, b.b }, t);
+    return { c.r, c.g, c.b };
+}
 
 struct Canvas {
     int w, h;
@@ -375,6 +543,13 @@ Mask Halo(const Mask& m, int r) {
     return g;
 }
 
+const Mask& CachedHalo(const Mask& m, int r, const std::wstring& key) {
+    std::wstring k = L"halo|" + std::to_wstring(r) + L"|" + key;
+    auto f = g_masks.find(k);
+    if (f != g_masks.end()) return f->second;
+    return g_masks[k] = Halo(m, r);
+}
+
 // One drawn piece of the strip. Normal pieces follow each other from left to right. A piece with an
 // `anchor` (index of an earlier piece) is a caption: drawn over that piece, `bx`/`by` from its top-left
 // corner, and taking no room of its own. Branded devices add a glow behind the glyph and a level bar.
@@ -390,6 +565,8 @@ struct Piece {
     Mask halo;        // glow drawn behind the glyph (branded devices)
     int haloR = 0, haloAlpha = 0;
     int px = INT_MIN, py = 0;  // fixed top-left position (stacked and vertical layouts); INT_MIN = flow left to right
+    int dx = 0, dy = 0;        // animation offset, applied when drawing (does not change the layout)
+    double shimmer = -1;       // >= 0: moving highlight on the level bar while charging
 };
 
 // Three arrangements of the same pieces:
@@ -403,53 +580,104 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     Rgb red = g_light ? Rgb{ 196, 30, 40 } : Rgb{ 255, 90, 90 };
     Rgb charge = g_light ? Rgb{ 0, 120, 212 } : Rgb{ 96, 205, 255 };
     Rgb full = g_light ? Rgb{ 16, 124, 16 } : Rgb{ 108, 203, 95 };  // Windows "success" green
-    HFONT icons = MakeFont(Px(16), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
-    HFONT bolt = MakeFont(Px(11), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
-    HFONT text = MakeFont(Px(13), FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI", Px(12));
-    HFONT caption = MakeFont(std::max(8, Px(7)), FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");  // never under 8 px
+    // Keep the caches bounded; nothing from them is held across calls.
+    if (g_masks.size() > 400) g_masks.clear();
+    const std::wstring dpiKey = std::to_wstring(Dpi());
+    HFONT icons = CachedFont(Px(16), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
+    HFONT bolt = CachedFont(Px(11), FW_NORMAL, L"Segoe Fluent Icons", L"Segoe MDL2 Assets");
+    HFONT text = CachedFont(Px(13), FW_NORMAL, L"Segoe UI Variable Text", L"Segoe UI", Px(12));
+    HFONT caption = CachedFont(std::max(8, Px(7)), FW_SEMIBOLD, L"Segoe UI Variable Text", L"Segoe UI");  // never under 8 px
+    const std::wstring iconsKey = L"icons" + dpiKey, boltKey = L"bolt" + dpiKey,
+                       textKey = L"text" + dpiKey, captionKey = L"caption" + dpiKey;
+    const ULONGLONG now = GetTickCount64();
+    const bool motion = AnimationsOn();
+    const Rgb gray = g_light ? Rgb{ 120, 120, 120 } : Rgb{ 150, 150, 150 };
+    const Rgb orange = g_light ? Rgb{ 202, 110, 0 } : Rgb{ 255, 160, 40 };
+    const double pi = 3.14159265358979323846;
 
     std::vector<Piece> out;
     struct Slot { int icon, label, bolt; };  // indices of one device's pieces
     std::vector<Slot> slots;
-    if (g_items.empty()) out.push_back({ RenderMask(std::wstring(1, kBatteryUnknown), icons, g_light), fg, 110, 0 });
-    for (size_t i = 0; i < g_items.size(); i++) {
-        const auto& it = g_items[i];
-        int a = it.dim ? (it.percent >= 0 ? 200 : 120) : 255;
+    const std::vector<Drawn> drawn = DrawnItems(now, motion);
+    if (drawn.empty())
+        out.push_back({ TextMask(std::wstring(1, kBatteryUnknown), icons, iconsKey), fg, 110, 0 });
+    for (size_t i = 0; i < drawn.size(); i++) {
+        const auto& it = drawn[i].item;
+        const double fade = drawn[i].fade;
+        const int slide = (int)std::lround(Px(8) * (1.0 - fade));  // arriving and leaving devices drift sideways
+        auto found = g_anim.find(it.key);
+        const DevAnim* an = found != g_anim.end() ? &found->second : nullptr;
+        // Sleeping with a known level: the percentage stays bright, the device glyph and level bar go gray.
+        const bool sleepingKnown = it.dim && it.percent >= 0;
+        const double sleep = an ? SleepMix(*an, now) : (sleepingKnown ? 1.0 : 0.0);
+        const int a = (int)((it.dim && !sleepingKnown ? 120 : 255) * fade);
         Rgb tc = it.low ? red : fg;
+        if (it.low && an && motion && an->lowStart) {
+            // A fresh low level: three soft red-white pulses, ending on the steady red.
+            double t = (double)(now - an->lowStart) / kLowCycleMs;
+            if (t < kLowCycles) {
+                double s = std::sin(pi * t);
+                tc = MixRgb(red, fg, s * s);
+            }
+        }
         bool mark = it.charging || it.full;  // bolt while charging, green check mark once full
         size_t glyph = out.size();
         slots.push_back({ (int)glyph, (int)glyph + 1, mark ? (int)glyph + 2 : -1 });
         bool branded = it.accent != Accent::None;
         BrandColor bc = AccentColor(it.accent, g_light);
         Rgb accent{ bc.r, bc.g, bc.b };
-        Piece icon{ RenderMask(std::wstring(1, Glyph(it.kind, it.bluetooth)), icons, g_light), branded ? accent : fg, a, Px(5) };
+        const std::wstring glyphText(1, Glyph(it.kind, it.bluetooth));
+        Piece icon{ TextMask(glyphText, icons, iconsKey), MixRgb(branded ? accent : fg, gray, sleep), a, Px(5) };
+        const bool charging = it.charging && !it.full;
+        const double shimmer = motion && charging && it.percent >= 0 ? std::fmod((double)now / kShimmerMs, 1.0) : -1.0;
+        const std::wstring maskKey = iconsKey + L"|" + glyphText;
         if (branded && !it.dim) {
             icon.haloR = Px(3);
-            icon.halo = Halo(icon.m, icon.haloR);
-            icon.haloAlpha = g_light ? 60 : 140;
+            icon.halo = CachedHalo(icon.m, icon.haloR, maskKey);
+            icon.haloAlpha = (int)((g_light ? 60 : 140) * (1.0 - sleep));
         }
+        icon.dx = slide;
         out.push_back(std::move(icon));
         std::wstring t = !it.text.empty() ? it.text : it.percent >= 0 ? std::to_wstring(it.percent) + L"%" : L"?";
-        Piece label{ RenderMask(t, text, g_light), tc, a, mark ? Px(2) : 0 };
-        if (branded && it.percent >= 0) {
-            label.barPct = it.percent;
-            label.barColor = it.low ? red : accent;
+        Piece label{ TextMask(t, text, textKey), tc, a, mark ? Px(2) : 0 };
+        label.dx = slide;
+        if (an && motion && an->rollStart) {
+            // The new number slides in from the direction the level moved.
+            double e = shapes::EaseOut(Progress(an->rollStart, now, kRollMs));
+            if (e < 1.0) {
+                label.dy = (int)std::lround(an->rollDir * Px(6) * (1.0 - e));
+                label.alpha = (int)(label.alpha * (0.35 + 0.65 * e));
+            }
         }
+        // Thin level bar under every percentage (personal build): green, orange from 30 %, red when low,
+        // blue while charging, the brand color when enabled. Devices without a level keep an empty track so
+        // all percentages stay on one baseline.
+        Rgb level = charging         ? charge
+                  : it.full          ? full
+                  : it.low           ? red
+                  : it.percent <= 30 ? orange
+                  : branded          ? accent
+                                     : full;
+        label.barPct = std::max(0, it.percent);
+        label.barColor = it.low ? red : MixRgb(level, gray, sleep);
+        label.shimmer = shimmer;
         out.push_back(std::move(label));
-        if (mark) out.push_back({ RenderMask(std::wstring(1, it.full ? kCheck : kBolt), bolt, g_light), it.full ? full : charge, a, 0 });
-        out.back().gapAfter = i + 1 < g_items.size() ? Px(14) : 0;
+        if (mark) {
+            int ba = a;
+            if (charging && motion) ba = (int)(a * (0.45 + 0.55 * (0.5 - 0.5 * std::cos(2 * pi * (double)(now % kBreathMs) / kBreathMs))));
+            Piece b{ TextMask(std::wstring(1, it.full ? kCheck : kBolt), bolt, boltKey), it.full ? full : charge, ba, 0 };
+            b.dx = slide;
+            out.push_back(std::move(b));
+        }
+        out.back().gapAfter = i + 1 < drawn.size() ? Px(14) : 0;
         if (!it.label.empty()) {  // tiny caption in the bottom-right corner of the icon
-            Piece c{ RenderMask(it.label, caption, g_light), fg, a, 0 };
+            Piece c{ TextMask(it.label, caption, captionKey), fg, a, 0 };
             c.anchor = (int)glyph;
             c.bx = out[glyph].m.w - c.m.w + Px(3);
             c.by = out[glyph].m.h - c.m.h + Px(3);
             out.push_back(c);
         }
     }
-    DeleteObject(icons);
-    DeleteObject(bolt);
-    DeleteObject(text);
-    DeleteObject(caption);
 
     height = barH;
     const int rowGap = Px(2), barRoom = Px(5);  // barRoom: space for a brand level bar under the text
@@ -554,6 +782,8 @@ void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size) {
             bool fixed = p.px != INT_MIN;  // stacked / vertical layout: Layout() placed it
             xs[i] = fixed ? p.px : x;
             ys[i] = fixed ? p.py : (H - p.m.h) / 2;
+            if (!fixed) x += p.m.w + p.gapAfter;
+            xs[i] += p.dx;
             if (p.haloR) cv.Draw(p.halo, xs[i] - p.haloR, ys[i] - p.haloR, p.color, p.haloAlpha * p.alpha / 255);
             if (p.barPct >= 0) {
                 // The bar spans the text's width, like Synapse's battery bar; in the row layout text and bar
@@ -562,11 +792,17 @@ void PaintStrip(HWND wnd, HWND taskbar, bool hover, SIZE& size) {
                 if (!fixed) ys[i] = (H - (p.m.h + gap + bh)) / 2;
                 int by = ys[i] + p.m.h + gap;
                 int fill = std::max(p.barPct > 0 ? 1 : 0, (p.barPct * p.m.w + 50) / 100);
+                double glintAt = p.shimmer * fill, glintW = std::max(3.0, fill * 0.35);
                 for (int yy = by; yy < by + bh; yy++)
-                    for (int xx = 0; xx < p.m.w; xx++)
+                    for (int xx = 0; xx < p.m.w; xx++) {
                         cv.Blend(xs[i] + xx, yy, xx < fill ? p.barColor : track, xx < fill ? p.alpha : 45 * p.alpha / 255);
+                        if (p.shimmer >= 0 && xx < fill) {  // highlight running along the bar while charging
+                            double d = (xx - glintAt) / glintW;
+                            cv.Blend(xs[i] + xx, yy, Rgb{ 255, 255, 255 }, (int)(p.alpha * 0.7 * std::exp(-d * d * 4)));
+                        }
+                    }
             }
-            if (!fixed) x += p.m.w + p.gapAfter;
+            ys[i] += p.dy;
         } else {  // caption: one-pixel outline in the taskbar's colour so it reads over the icon's lines
             xs[i] = xs[p.anchor] + p.bx;
             ys[i] = ys[p.anchor] + p.by;
@@ -803,6 +1039,35 @@ void PaintAll() {
     for (auto& m : g_mirrors) PaintMirror(m);
 }
 
+// Starts, retimes or stops the frame timer to match what is animating now.
+void ScheduleFrames() {
+    UINT want = g_wnd ? FrameInterval(GetTickCount64()) : 0;
+    if (want == g_animInterval) return;
+    if (g_wnd) {
+        if (want) SetTimer(g_wnd, kAnimTimer, want, nullptr);
+        else KillTimer(g_wnd, kAnimTimer);
+    }
+    g_animInterval = want;
+}
+
+void OnAnimFrame() {
+    const ULONGLONG now = GetTickCount64();
+    bool sizeChanged = false;
+    for (auto it = g_ghosts.begin(); it != g_ghosts.end();) {
+        if (now - it->start >= (ULONGLONG)kAppearMs) {
+            if (std::none_of(g_items.begin(), g_items.end(), [&](const WidgetItem& w) { return w.key == it->item.key; }))
+                g_anim.erase(it->item.key);
+            it = g_ghosts.erase(it);
+            sizeChanged = true;  // the strip narrows once the device has faded out
+        } else {
+            ++it;
+        }
+    }
+    PaintAll();
+    if (sizeChanged) widget::Reposition();
+    ScheduleFrames();
+}
+
 // Hover highlight for the strip under the mouse: the primary one or a mirror.
 void SetHover(HWND h, bool on) {
     if (h == g_wnd) {
@@ -833,7 +1098,10 @@ LRESULT CALLBACK WidgetProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONUP:
         case WM_RBUTTONUP:
-            PostMessageW(g_notify, g_clickMsg, 0, 0);
+            PostMessageW(g_notify, g_clickMsg, msg == WM_RBUTTONUP ? 1 : 0, (LPARAM)h);
+            return 0;
+        case WM_TIMER:
+            if (wp == kAnimTimer) OnAnimFrame();
             return 0;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
@@ -894,6 +1162,7 @@ bool Create(HINSTANCE inst, HWND notifyWnd, UINT clickMsg, bool lightTheme) {
     Paint();
     g_lastW = -1;
     Reposition();
+    ScheduleFrames();  // e.g. resume the charging animation after Explorer restarted
     if (!g_primaryHidden) ShowWindow(g_wnd, SW_SHOWNOACTIVATE);  // hidden when only another monitor is chosen
     return true;
 }
@@ -913,6 +1182,7 @@ void Destroy() {
     if (g_wbWake) WatchWidgetsButton(nullptr);
     if (g_tip) { DestroyWindow(g_tip); g_tip = nullptr; }
     if (g_wnd) { DestroyWindow(g_wnd); g_wnd = nullptr; }
+    g_animInterval = 0;  // the frame timer went with the window
     g_taskbar = nullptr;
     g_hover = false;
 }
@@ -920,6 +1190,7 @@ void Destroy() {
 bool Alive() { return g_wnd && IsWindow(g_wnd) && g_taskbar && IsWindow(g_taskbar); }
 
 void SetItems(const std::vector<WidgetItem>& items, const std::wstring& tooltip) {
+    UpdateAnimations(items);
     g_items = items;
     if (tooltip != g_tipText && g_tip) {
         g_tipText = tooltip;
@@ -935,6 +1206,7 @@ void SetItems(const std::vector<WidgetItem>& items, const std::wstring& tooltip)
     }
     PaintAll();
     Reposition();
+    ScheduleFrames();
 }
 
 void SetLightTheme(bool light) {
@@ -953,6 +1225,8 @@ void SetStacked(bool on) {
     PaintAll();
     if (g_wnd) Reposition();
 }
+
+wchar_t DeviceGlyph(DeviceKind kind, bool bluetooth) { return Glyph(kind, bluetooth); }
 
 void SetMonitorChoice(const std::wstring& choice) {
     g_choice = choice.empty() ? L"all" : choice;

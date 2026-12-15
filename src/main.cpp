@@ -23,6 +23,7 @@
 #include "alert_rules.h"
 #include "devices.h"
 #include "battery_history.h"
+#include "flyout.h"
 #include "i18n.h"
 #include "json_output.h"
 #include "labels.h"
@@ -30,6 +31,7 @@
 #include "report.h"
 #include "rename_dialog.h"
 #include "widget.h"
+#include "app_version.h"
 #include "update_win.h"
 #include "update_apply.h"
 
@@ -38,6 +40,7 @@ namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_RESULTS = WM_APP + 2;
 constexpr UINT WM_WIDGET_CLICK = WM_APP + 3;
+constexpr UINT WM_FLYOUT = WM_APP + 20;  // flyout::Command in wParam, row index in lParam
 constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_WIDGET = 2;
 constexpr UINT_PTR TIMER_ALERT_ICON = 3;
@@ -47,13 +50,14 @@ constexpr UINT_PTR TIMER_BT_RADIOS = 6;
 // "Check battery every" choices in seconds; 60 is the default. A poll resets an awake device's sleep timer,
 // so a device only sleeps if its timer is shorter than the interval.
 constexpr DWORD POLL_SECONDS[] = { 30, 60, 120, 300, 600, 900, 1800, 3600 };
-constexpr int LOW_BATTERY = 15;
+// Warn once when the discharge forecast drops to this many hours (personal build).
+constexpr double kForecastWarnHours = 3.0;
 constexpr UINT PLACEHOLDER_ID = 1;
 constexpr UINT ALERT_ICON_ID = 2;
 
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
-    ID_BRAND_COLORS, ID_STACKED, ID_SHOW_DISCONNECTED, ID_RECORD_HISTORY, ID_DIM_SLEEPING,
+    ID_BRAND_COLORS, ID_STACKED, ID_SHOW_DISCONNECTED, ID_RECORD_HISTORY,
     ID_POLL_FIRST = 500,  // "Check battery every": ID_POLL_FIRST + 0..7
     ID_UPDATE = 200, ID_AUTO_UPDATE,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
@@ -80,7 +84,6 @@ bool g_wantWidget = true;      // user's choice: taskbar widget (default) or tra
 bool g_useWidget = false;      // what is actually shown right now
 bool g_hideLastKnown = false;  // hide (last known) / asleep devices from taskbar and tray
 bool g_showDisconnectedDevices = false;  // opt-in, explicit driver-reported offline devices only
-bool g_dimSleeping = true;  // dim a sleeping device's last known value (menu option, on by default)
 bool g_recordHistory = true;  // save readings for "Battery history..." (menu option, on by default)
 std::wstring g_widgetMonitor = L"all";  // which taskbars show the widget: "all", "main" or one monitor id
 bool g_widgetBackground = false;  // draw a plate behind the taskbar text (transparent taskbar themes)
@@ -92,6 +95,10 @@ struct TrayEntry {
     UINT uid = 0;
     DeviceStatus st;
     int lastPct = -1;        // last known percentage, kept while the device sleeps
+    ULONGLONG lastPctTick = 0;  // when lastPct was read (GetTickCount64)
+    bool seenOnce = false;      // had a poll result before this one (no "charged" notice at startup)
+    bool fullNotified = false;  // "fully charged" already shown for this charge
+    bool forecastWarned = false;  // "about 3 h left" already shown for this discharge
     ULONGLONG lastSeen = 0;
     SYSTEMTIME lastReading{};
     bool added = false;
@@ -112,8 +119,8 @@ struct RadioNotification {
 std::vector<RadioNotification> g_radioNotifications;
 
 void CloseRadioNotification(const RadioNotification& radio) {
-    UnregisterDeviceNotification(radio.registration);
-    CloseHandle(radio.radio);
+    if (radio.registration) UnregisterDeviceNotification(radio.registration);
+    if (radio.radio) CloseHandle(radio.radio);
 }
 
 void WatchBluetoothRadios(HWND window) {
@@ -170,15 +177,67 @@ void OnBluetoothDeviceChange(HWND window, WPARAM change, const DEV_BROADCAST_HDR
     auto radio = std::find_if(g_radioNotifications.begin(), g_radioNotifications.end(),
         [&](const RadioNotification& item) { return item.registration == handle.dbch_hdevnotify; });
     if (radio == g_radioNotifications.end()) return;
-    if (change == DBT_DEVICEQUERYREMOVE || change == DBT_DEVICEREMOVECOMPLETE) {
+    if (change == DBT_DEVICEQUERYREMOVE) {
+        // Let Windows remove the adapter: drop our handle but keep the registration, so a
+        // cancelled removal (QUERYREMOVEFAILED) or the final REMOVECOMPLETE still arrives.
+        if (radio->radio) { CloseHandle(radio->radio); radio->radio = nullptr; }
+    } else if (change == DBT_DEVICEQUERYREMOVEFAILED) {
+        SetTimer(window, TIMER_BT_RADIOS, 500, nullptr);  // the adapter stayed: watch it again
+    } else if (change == DBT_DEVICEREMOVECOMPLETE || change == DBT_DEVICEREMOVEPENDING) {
         CloseRadioNotification(*radio);
         g_radioNotifications.erase(radio);
-        SetTimer(window, TIMER_BT_RADIOS, 500, nullptr);
+        SetTimer(window, TIMER_DEBOUNCE, 2500, nullptr);  // its devices are gone; a new adapter is picked up by its interface arrival
     } else if (change == DBT_CUSTOMEVENT && IsBluetoothLinkChange(handle)) {
         // Windows may update the connection property after delivering the radio event.
         SetTimer(window, TIMER_BT_REFRESH, 600, nullptr);
         SetTimer(window, TIMER_BT_RETRY, 2500, nullptr);
     }
+}
+
+// One-time import from the original BatteryHub: settings, device names, alert levels and battery history.
+// Only values the personal build has not set yet are copied, so earlier personal choices win.
+void ImportLegacyData() {
+    HKEY target;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &target, nullptr) !=
+        ERROR_SUCCESS)
+        return;
+    DWORD imported = 0, size = sizeof(imported);
+    if (RegGetValueW(target, nullptr, L"LegacyImported", RRF_RT_REG_DWORD, nullptr, &imported, &size) == ERROR_SUCCESS &&
+        imported) {
+        RegCloseKey(target);
+        return;
+    }
+    HKEY source;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, personal_profile::legacySettings, 0, KEY_READ, &source) == ERROR_SUCCESS) {
+        DWORD maxName = 0, maxData = 0;
+        if (RegQueryInfoKeyW(source, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &maxName, &maxData,
+                             nullptr, nullptr) == ERROR_SUCCESS) {
+            std::vector<wchar_t> name(maxName + 1);
+            std::vector<BYTE> data(maxData + 1);
+            for (DWORD i = 0;; i++) {
+                DWORD nameLen = maxName + 1, dataLen = maxData + 1, type = 0;
+                LSTATUS r = RegEnumValueW(source, i, name.data(), &nameLen, nullptr, &type, data.data(), &dataLen);
+                if (r == ERROR_NO_MORE_ITEMS) break;
+                if (r != ERROR_SUCCESS) continue;
+                // Update state of the original is meaningless here.
+                if (_wcsicmp(name.data(), L"AutoCheckUpdates") == 0) continue;
+                if (RegQueryValueExW(target, name.data(), nullptr, nullptr, nullptr, nullptr) == ERROR_FILE_NOT_FOUND)
+                    RegSetValueExW(target, name.data(), 0, type, data.data(), dataLen);
+            }
+        }
+        RegCloseKey(source);
+    }
+    wchar_t local[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if (n && n < MAX_PATH) {
+        std::wstring from = std::wstring(local) + personal_profile::legacyFolder + L"\\battery_history.tsv";
+        std::wstring folder = std::wstring(local) + personal_profile::folder;
+        CreateDirectoryW(folder.c_str(), nullptr);
+        CopyFileW(from.c_str(), (folder + L"\\battery_history.tsv").c_str(), TRUE);  // never over the personal history
+    }
+    imported = 1;
+    RegSetValueExW(target, L"LegacyImported", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&imported), sizeof(imported));
+    RegCloseKey(target);
 }
 
 // User-supplied names are presentation-only, keyed by stable DeviceStatus.key.
@@ -289,13 +348,20 @@ bool IsEntryHidden(const TrayEntry& e) {
     return g_hideLastKnown && (e.st.asleep || (e.st.percent < 0 && e.lastPct >= 0));
 }
 
-bool ShouldDim(const DeviceStatus& s) {
-    // An explicitly offline device keeps its dimmed "x", whatever the sleeping-device choice is.
-    if (!s.connected) return true;
-    // A sleeping device has no fresh reading: keep the last one, optionally at full brightness.
-    if (s.asleep && !g_dimSleeping) return false;
-    return s.percent < 0;
+// Personal build: sleep is not shown. A sleeping device keeps its last level at full brightness, because
+// it changes too slowly to matter; only a level not refreshed for a day is replaced by "?".
+constexpr ULONGLONG kStaleAfterMs = 24ULL * 60 * 60 * 1000;
+
+// The level to display: the live one, else the last known one while it is less than a day old; -1 = none.
+int ShownPercent(const TrayEntry& e) {
+    if (!e.st.connected) return -1;
+    if (e.st.percent >= 0) return e.st.percent;
+    if (e.lastPct >= 0 && GetTickCount64() - e.lastPctTick < kStaleAfterMs) return e.lastPct;
+    return -1;
 }
+
+// Dimmed only when there is no level worth showing: offline ("x"), never read or stale ("?").
+bool ShouldDim(const TrayEntry& e) { return ShownPercent(e) < 0; }
 
 bool LoadBoolSetting(const wchar_t* name, bool defaultVal) {
     DWORD v = defaultVal ? 1 : 0, sz = sizeof(v);
@@ -311,6 +377,16 @@ void SaveBoolSetting(const wchar_t* name, bool on) {
 // A REG_MULTI_SZ with one "device-key<TAB>threshold" entry per override.
 // Threshold -1 disables alerts; a missing key uses the default 15%.
 std::map<std::wstring, int> g_alertOverrides;
+
+// One low-battery threshold for everything: the notification, the red color and the red pulses. With
+// notifications off for a device the colors still use the default threshold, but nothing pulses.
+bool AlertsOn(const std::wstring& key) {
+    return alerts::EffectiveThreshold(g_alertOverrides, key) != alerts::kDisabled;
+}
+int LowAt(const std::wstring& key) {
+    int t = alerts::EffectiveThreshold(g_alertOverrides, key);
+    return t == alerts::kDisabled ? alerts::kDefaultThreshold : t;
+}
 
 void LoadAlertThresholds() {
     DWORD size = 0;
@@ -355,8 +431,6 @@ bool LoadHideLastKnown() { return LoadBoolSetting(L"HideLastKnownDevices", false
 void SaveHideLastKnown(bool on) { SaveBoolSetting(L"HideLastKnownDevices", on); }
 bool LoadShowDisconnectedDevices() { return LoadBoolSetting(L"ShowDisconnectedDevices", false); }
 void SaveShowDisconnectedDevices(bool on) { SaveBoolSetting(L"ShowDisconnectedDevices", on); }
-bool LoadDimSleeping() { return LoadBoolSetting(L"DimSleepingDevices", true); }
-void SaveDimSleeping(bool on) { SaveBoolSetting(L"DimSleepingDevices", on); }
 bool LoadRecordHistory() { return LoadBoolSetting(L"RecordBatteryHistory", true); }
 void SaveRecordHistory(bool on) { SaveBoolSetting(L"RecordBatteryHistory", on); }
 bool LoadWidgetBackground() { return LoadBoolSetting(L"WidgetBackground", false); }
@@ -466,7 +540,7 @@ HICON RenderIcon(const std::wstring& text, int barPct, Rgb textColor, Rgb barCol
     HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &ibits, nullptr, 0);
     auto* ip = static_cast<DWORD*>(ibits);
     memset(ip, 0, (size_t)S * S * 4);
-    const int alphaScale = dim ? (barPct >= 0 ? 200 : 140) : 255;
+    const int alphaScale = dim && barPct < 0 ? 140 : 255;  // a known level is shown gray-barred instead (IconFor)
     auto put = [&](int x, int y, Rgb c, int a) {
         if (x < 0 || y < 0 || x >= S || y >= S || a <= 0) return;
         a = a * alphaScale / 255;
@@ -510,15 +584,17 @@ Rgb Foreground() { return g_lightTaskbar ? Rgb{ 0, 0, 0 } : Rgb{ 255, 255, 255 }
 
 Accent AccentFor(const DeviceStatus& s) { return g_brandColors ? BrandOf(s) : Accent::None; }
 
-HICON IconFor(int pct, bool charging, bool dim, Accent accent) {
+HICON IconFor(int pct, bool charging, bool dim, Accent accent, int lowAt) {
     Rgb fg = Foreground();
     BrandColor bc = AccentColor(accent, g_lightTaskbar);
     Rgb bar = charging        ? Rgb{ 0, 170, 255 }
-            : pct <= LOW_BATTERY ? Rgb{ 232, 32, 48 }
+            : pct <= lowAt    ? Rgb{ 232, 32, 48 }
             : pct <= 30       ? Rgb{ 255, 150, 0 }
             : accent != Accent::None ? Rgb{ bc.r, bc.g, bc.b }
                               : Rgb{ 30, 190, 90 };
-    Rgb text = (!charging && pct >= 0 && pct <= LOW_BATTERY) ? Rgb{ 240, 50, 60 } : fg;
+    // Sleeping with a known level: the number stays bright, the bar turns gray.
+    if (dim && pct >= 0 && !charging) bar = g_lightTaskbar ? Rgb{ 120, 120, 120 } : Rgb{ 150, 150, 150 };
+    Rgb text = (!charging && pct >= 0 && pct <= lowAt) ? Rgb{ 240, 50, 60 } : fg;
     std::wstring t = pct < 0 ? L"?" : std::to_wstring(pct);
     return RenderIcon(t, pct, text, bar, dim);
 }
@@ -545,15 +621,42 @@ std::wstring StatusText(const TrayEntry& e) {
     return t;
 }
 
+// When the last fresh reading arrived: "at 01:47", "yesterday at 23:10" or "12 Dec at 09:05".
+// Absolute on purpose: the tooltip text is only rebuilt on each poll, so "5 min ago" would go stale.
+std::wstring ReadingTime(const SYSTEMTIME& t) {
+    if (t.wYear == 0) return L"";
+    wchar_t time[40];
+    if (!GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &t, nullptr, time, ARRAYSIZE(time))) return L"";
+    auto dayNumber = [](const SYSTEMTIME& s) {
+        SYSTEMTIME d = s;
+        d.wHour = d.wMinute = d.wSecond = d.wMilliseconds = 0;
+        FILETIME f{};
+        SystemTimeToFileTime(&d, &f);
+        ULARGE_INTEGER u{};
+        u.LowPart = f.dwLowDateTime;
+        u.HighPart = f.dwHighDateTime;
+        return u.QuadPart / 864000000000ULL;  // 100 ns units per day
+    };
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    ULONGLONG today = dayNumber(now), day = dayNumber(t);
+    if (day == today) return TF(L"at {time}", { { L"time", time } });
+    if (day + 1 == today) return TF(L"yesterday at {time}", { { L"time", time } });
+    wchar_t date[40];
+    if (!GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &t, L"d MMM", date, ARRAYSIZE(date), nullptr)) return time;
+    return TF(L"{date} at {time}", { { L"date", date }, { L"time", time } });
+}
+
+// Two lines: "Name — 78%" and "Bluetooth · at 01:47". The tray keeps 127 characters,
+// so the connection detail gives way first and the time stays.
 std::wstring DeviceTooltip(const TrayEntry& e) {
-    std::wstring tip = DisplayName(e) + L": " + StatusText(e);
-    if (!e.st.via.empty()) tip += L" · " + std::wstring(T(e.st.via));
-    if (e.lastReading.wYear != 0) {
-        wchar_t time[40];
-        if (GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &e.lastReading, nullptr, time, ARRAYSIZE(time)))
-            tip += L" · " + TF(L"Received at {time}", {{L"time", time}});
-    }
-    return tip;
+    std::wstring head = DisplayName(e) + L" \u2014 " + StatusText(e);
+    std::wstring via = e.st.via.empty() ? L"" : std::wstring(T(e.st.via));
+    std::wstring when = ReadingTime(e.lastReading);
+    std::wstring detail = via;
+    if (!when.empty()) detail += (detail.empty() ? L"" : L" \u00B7 ") + when;
+    if (head.size() + 1 + detail.size() > 127 && !when.empty()) detail = when;
+    return detail.empty() ? head : head + L"\n" + detail;
 }
 
 void TrayCall(DWORD msg, UINT uid, HICON icon, const std::wstring& tip, const wchar_t* infoTitle = nullptr,
@@ -585,10 +688,15 @@ void TrayDelete(UINT uid) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+void ShowNotice(TrayEntry& e, const std::wstring& title, const std::wstring& message);
+
 void ShowBatteryAlert(TrayEntry& e) {
-    const std::wstring title = T(L"Low battery");
-    const std::wstring message = TF(L"{name} is at {percent}%",
-                                   { { L"name", DisplayName(e) }, { L"percent", std::to_wstring(e.st.percent) } });
+    ShowNotice(e, T(L"Low battery"),
+               TF(L"{name} is at {percent}%", { { L"name", DisplayName(e) }, { L"percent", std::to_wstring(e.st.percent) } }));
+}
+
+// A Windows notification for one device: from its own tray icon, or a short-lived one in widget mode.
+void ShowNotice(TrayEntry& e, const std::wstring& title, const std::wstring& message) {
     if (!g_useWidget && e.added) {
         TrayCall(NIM_MODIFY, e.uid, e.icon, DisplayName(e) + L"\n" + StatusText(e), title.c_str(), message);
         return;
@@ -597,7 +705,7 @@ void ShowBatteryAlert(TrayEntry& e) {
     // long enough for the shell to display the notification, then remove it.
     if (!g_placeholderIcon) g_placeholderIcon = RenderIcon(L"-", -1, Foreground(), Foreground(), true);
     TrayCall(g_alertIconAdded ? NIM_MODIFY : NIM_ADD, ALERT_ICON_ID, g_placeholderIcon,
-             L"BatteryHub", title.c_str(), message);
+             kAppName, title.c_str(), message);
     g_alertIconAdded = true;
     SetTimer(g_hwnd, TIMER_ALERT_ICON, 60 * 1000, nullptr);
 }
@@ -611,7 +719,7 @@ void UpdatePlaceholder() {
     for (auto& [k, e] : g_entries) any |= e.added;
     if (!any && !g_placeholder) {
         if (!g_placeholderIcon) g_placeholderIcon = RenderIcon(L"-", -1, Foreground(), Foreground(), true);
-        TrayCall(NIM_ADD, PLACEHOLDER_ID, g_placeholderIcon, std::wstring(L"BatteryHub\n") + T(L"No devices with battery info found"));
+        TrayCall(NIM_ADD, PLACEHOLDER_ID, g_placeholderIcon, std::wstring(kAppName) + L"\n" + T(L"No devices with battery info found"));
         g_placeholder = true;
     } else if (any && g_placeholder) {
         TrayDelete(PLACEHOLDER_ID);
@@ -627,16 +735,16 @@ void ApplyEntry(TrayEntry& e) {
         return;
     }
     // Never display an old percentage as a live reading for an explicitly offline device.
-    int shown = !s.connected ? -1 : (s.percent >= 0 ? s.percent : e.lastPct);
-    bool dim = ShouldDim(s);
+    int shown = ShownPercent(e);
+    bool dim = ShouldDim(e);
     // Fully charged on power: the normal green bar instead of the blue charging one.
     bool charging = s.connected && !s.asleep && s.charging && !s.full && shown < 100;
     Accent accent = AccentFor(s);
     std::wstring sig = std::to_wstring(shown) + (charging ? L"c" : L"") + (dim ? L"d" : L"") + (g_lightTaskbar ? L"l" : L"k") +
-                       L"a" + std::to_wstring((int)accent) + (s.connected ? L"|on" : L"|off");
+                       L"a" + std::to_wstring((int)accent) + L"t" + std::to_wstring(LowAt(s.key)) + (s.connected ? L"|on" : L"|off");
     if (sig != e.iconSig || !e.icon) {
         if (e.icon) DestroyIcon(e.icon);
-        e.icon = s.connected ? IconFor(shown, charging, dim, accent)
+        e.icon = s.connected ? IconFor(shown, charging, dim, accent, LowAt(s.key))
                              : RenderIcon(L"\u00D7", -1, Foreground(), Foreground(), true);
         e.iconSig = sig;
     }
@@ -680,8 +788,75 @@ std::vector<TrayEntry*> OrderedEntries(bool shownOnly) {
     return list;
 }
 
+void ShowMenu();
+
+// ---- flyout (left click on the widget) --------------------------------------------------------------
+std::vector<std::wstring> g_flyoutKeys;  // device key of each flyout row, for "open history"
+
+std::vector<FlyoutRow> FlyoutRows() {
+    std::vector<FlyoutRow> rows;
+    g_flyoutKeys.clear();
+    for (auto* e : OrderedEntries(true)) {
+        const DeviceStatus& s = e->st;
+        FlyoutRow r;
+        r.name = DisplayName(*e);
+        r.glyph = widget::DeviceGlyph(s.kind, s.via == L"Bluetooth");
+        r.offline = !s.connected;
+        r.percent = ShownPercent(*e);
+        r.asleep = !r.offline && r.percent < 0;  // muted only when the level is unknown or stale
+        r.charging = !r.offline && !s.asleep && s.charging;
+        r.full = !r.offline && (s.full || (s.charging && r.percent >= 100));
+        r.low = !r.offline && !r.charging && r.percent >= 0 && r.percent <= LowAt(s.key);
+        Accent accent = AccentFor(s);
+        if (accent != Accent::None) {
+            BrandColor bc = AccentColor(accent, g_lightTaskbar);
+            r.hasAccent = true;
+            r.accentR = bc.r;
+            r.accentG = bc.g;
+            r.accentB = bc.b;
+        }
+        if (r.offline) r.value = L"\u2014";
+        else if (!s.levelText.empty() && s.percent >= 0) r.value = T(s.levelText);
+        else r.value = r.percent >= 0 ? std::to_wstring(r.percent) + L"%" : L"?";
+        std::wstring state;
+        if (r.offline) state = T(L"off / not connected");
+        else if (r.full) state = T(L"fully charged");
+        else if (r.charging) state = T(L"charging");
+        else if (s.asleep) state = T(L"asleep");
+        else state = battery_history::RemainingText(s.key);
+        if (state.empty()) state = ReadingTime(e->lastReading);
+        std::wstring via = s.via.empty() ? L"" : std::wstring(T(s.via));
+        r.detail = via.empty() ? state : state.empty() ? via : via + L" \u00B7 " + state;
+        r.history = battery_history::Recent(s.key, 24);
+        rows.push_back(std::move(r));
+        g_flyoutKeys.push_back(s.key);
+    }
+    return rows;
+}
+
+void ToggleFlyout(HWND anchor) {
+    if (flyout::Visible()) { flyout::Hide(); return; }
+    // The click that just closed the panel (it lost focus to the taskbar) must not reopen it.
+    if (GetTickCount64() - flyout::HiddenAt() < 300) return;
+    flyout::Show(g_inst, g_hwnd, WM_FLYOUT, anchor, g_lightTaskbar, FlyoutRows());
+}
+
+void OnFlyoutCommand(WPARAM cmd, LPARAM index) {
+    switch (cmd) {
+        case flyout::Refresh: SetEvent(g_refreshEvt); break;
+        case flyout::Settings: ShowMenu(); break;
+        case flyout::OpenHistory:
+            if (index >= 0 && (size_t)index < g_flyoutKeys.size()) {
+                auto it = g_entries.find(g_flyoutKeys[index]);
+                if (it != g_entries.end()) battery_history::Show(g_hwnd, it->first, DisplayName(it->second));
+            }
+            break;
+    }
+}
+
 void UpdateWidget() {
-    if (!g_useWidget) return;
+    if (!g_useWidget) { flyout::Hide(); return; }
+    if (flyout::Visible()) flyout::Update(FlyoutRows());
     std::vector<TrayEntry*> list = OrderedEntries(true);
     // Two devices of one kind share an icon: give each a tiny caption so they can be told apart.
     std::vector<LabelInput> labelIn;
@@ -691,23 +866,25 @@ void UpdateWidget() {
     std::wstring tip;
     for (auto* e : list) {
         WidgetItem it;
+        it.key = e->st.key;
         it.kind = e->st.kind;
         bool offline = !e->st.connected;
-        it.percent = offline ? -1 : (e->st.percent >= 0 ? e->st.percent : e->lastPct);
+        it.percent = ShownPercent(*e);
         if (offline) it.text = L"\u00D7";  // clear status, not a stale percentage
         else if (e->st.percent >= 0) it.text = T(e->st.levelText);
         it.charging = !offline && !e->st.asleep && e->st.charging;
         it.full = !offline && (e->st.full || (e->st.charging && it.percent >= 100));
-        it.dim = ShouldDim(e->st);
-        it.low = !offline && !it.charging && it.percent >= 0 && it.percent <= LOW_BATTERY;
+        it.dim = ShouldDim(*e);
+        it.low = !offline && !it.charging && it.percent >= 0 && it.percent <= LowAt(e->st.key);
+        it.alertOn = AlertsOn(e->st.key);
         it.bluetooth = e->st.via == L"Bluetooth";
         it.label = labels[items.size()];
         it.accent = AccentFor(e->st);
         items.push_back(it);
-        if (!tip.empty()) tip += L"\n";
+        if (!tip.empty()) tip += L"\n\n";
         tip += DeviceTooltip(*e);
     }
-    if (tip.empty()) tip = std::wstring(L"BatteryHub: ") + T(L"No devices with battery info found");
+    if (tip.empty()) tip = std::wstring(kAppName) + L": " + T(L"No devices with battery info found");
     widget::SetItems(items, tip);
 }
 
@@ -719,6 +896,7 @@ void OnResults(std::vector<DeviceStatus>& results) {
         e.st = s;
         if (s.percent >= 0) {
             e.lastPct = s.percent;
+            e.lastPctTick = GetTickCount64();
             if (s.connected && !s.asleep) GetLocalTime(&e.lastReading);
         }
         e.lastSeen = GetTickCount64();
@@ -733,8 +911,35 @@ void OnResults(std::vector<DeviceStatus>& results) {
         if (g_alertLatches.size() > 256) g_alertLatches.erase(g_alertLatches.begin());
         if (g_recordHistory && s.connected && !s.asleep && s.percent >= 0)
             battery_history::Observe(s.key, s.percent, s.charging);
+        const bool alertsOn = AlertsOn(s.key) && !IsHidden(s.key);
+        // "Fully charged": once per charge, and not for a device that was already full when the app started.
+        bool charged = false;
+        const bool fullNow = s.connected && (s.full || (s.charging && s.percent >= 100));
+        if (fullNow) {
+            if (!e.fullNotified && e.seenOnce && alertsOn) charged = true;
+            e.fullNotified = true;
+        } else if (s.connected && s.percent >= 0 && s.percent < 95) {
+            e.fullNotified = false;  // used a little since: the next full charge is worth a notice again
+        }
+        // Early warning from the discharge forecast, once per discharge. Skipped once the level is already
+        // at the low-battery threshold: that notification covers it.
+        std::wstring forecastLeft;
+        if (s.connected && !s.asleep && s.percent >= 0) {
+            if (s.charging || s.full) {
+                e.forecastWarned = false;
+            } else if (!e.forecastWarned && alertsOn && !notify && s.percent > LowAt(s.key)) {
+                double hours = battery_history::RemainingHours(s.key);
+                if (hours > 0 && hours <= kForecastWarnHours) {
+                    e.forecastWarned = true;
+                    forecastLeft = battery_history::RemainingText(s.key);
+                }
+            }
+        }
+        e.seenOnce = true;
         ApplyEntry(e);
         if (notify) ShowBatteryAlert(e);
+        else if (charged) ShowNotice(e, T(L"Fully charged"), TF(L"{name} is fully charged", { { L"name", DisplayName(e) } }));
+        else if (!forecastLeft.empty()) ShowNotice(e, T(L"Charge soon"), DisplayName(e) + L": " + forecastLeft);
     }
     for (auto it = g_entries.begin(); it != g_entries.end();) {
         auto& e = it->second;
@@ -802,13 +1007,6 @@ void SetShowDisconnectedDevices(bool on) {
     SaveShowDisconnectedDevices(on);
     for (auto& [k, e] : g_entries) ApplyEntry(e);
     UpdatePlaceholder();
-    UpdateWidget();
-}
-
-void SetDimSleeping(bool on) {
-    g_dimSleeping = on;
-    SaveDimSleeping(on);
-    for (auto& [k, e] : g_entries) ApplyEntry(e);
     UpdateWidget();
 }
 
@@ -967,7 +1165,6 @@ void ShowMenu() {
     }
     AppendMenuW(m, MF_STRING | (g_hideLastKnown ? MF_CHECKED : 0), ID_HIDE_LAST_KNOWN, T(L"Hide last known / asleep devices"));
     AppendMenuW(m, MF_STRING | (g_showDisconnectedDevices ? MF_CHECKED : 0), ID_SHOW_DISCONNECTED, T(L"Show disconnected devices"));
-    AppendMenuW(m, MF_STRING | (g_dimSleeping ? MF_CHECKED : 0), ID_DIM_SLEEPING, T(L"Dim sleeping devices"));
     AppendMenuW(m, MF_STRING | (g_recordHistory ? MF_CHECKED : 0), ID_RECORD_HISTORY, T(L"Record battery history"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_wantWidget ? MF_CHECKED : 0), ID_MODE_WIDGET, T(L"Show on the taskbar (icon + percentage)"));
@@ -1033,14 +1230,11 @@ void ShowMenu() {
     }
     AppendMenuW(m, MF_STRING, ID_REFRESH, T(L"Refresh now"));
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, T(L"Start with Windows"));
-    AppendMenuW(m, MF_STRING, ID_REPORT, T(L"Request support for a device..."));
-    AppendMenuW(m, MF_STRING, ID_SUPPORT, T(L"Support the project..."));
+    // Personal build: no update, support or device-report items (they serve the original project).
+    // A grayed line shows which build is running instead.
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (updates::Busy() ? MF_GRAYED : 0), ID_UPDATE, updates::MenuLabel().c_str());
-    UINT updateFlags = MF_STRING | (updates::AutomaticEnabled() ? MF_CHECKED : 0) |
-                       (updates::Supported() ? 0 : MF_GRAYED);
-    AppendMenuW(m, updateFlags, ID_AUTO_UPDATE, T(L"Automatically check for updates"));
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    const std::wstring buildLine = std::wstring(kAppName) + L" " + appversion::wide;
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, buildLine.c_str());
     AppendMenuW(m, MF_STRING, ID_EXIT, T(L"Exit"));
     POINT pt;
     GetCursorPos(&pt);
@@ -1054,7 +1248,6 @@ void ShowMenu() {
         case ID_AUTOSTART: SetAutostart(!AutostartEnabled()); break;
         case ID_HIDE_LAST_KNOWN: SetHideLastKnown(!g_hideLastKnown); break;
         case ID_SHOW_DISCONNECTED: SetShowDisconnectedDevices(!g_showDisconnectedDevices); break;
-        case ID_DIM_SLEEPING: SetDimSleeping(!g_dimSleeping); break;
         case ID_RECORD_HISTORY: g_recordHistory = !g_recordHistory; SaveRecordHistory(g_recordHistory); break;
         case ID_WIDGET_BACKGROUND: SetWidgetBackground(!g_widgetBackground); break;
         case ID_MONITOR_ALL: SetWidgetMonitor(L"all"); break;
@@ -1189,7 +1382,15 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_WIDGET_CLICK:
-            ShowMenu();
+            if (wp == 1) {
+                flyout::Hide();
+                ShowMenu();
+            } else {
+                ToggleFlyout(reinterpret_cast<HWND>(lp));
+            }
+            return 0;
+        case WM_FLYOUT:
+            OnFlyoutCommand(wp, lp);
             return 0;
         case WM_ENDSESSION:  // sign-out / shutdown / installer restart manager
             if (wp) DestroyWindow(h);
@@ -1255,7 +1456,7 @@ int ListToConsole(bool dump) {
         std::wstring text = DumpHidCollections();
         wchar_t path[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, path);
-        wcscat_s(path, L"BatteryHub-dump.txt");
+        wcscat_s(path, personal_profile::dumpFile);
         HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
             std::wstring crlf;
@@ -1316,14 +1517,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine && wcsstr(cmdLine, L"--json")) return ListJson();
     if (cmdLine && wcsstr(cmdLine, L"--help")) {
         MessageBoxW(nullptr,
-                    L"BatteryHub options:\n\n"
+                    L"BatteryHub Personal options:\n\n"
                     L"--list   Print devices and battery levels\n"
                     L"--json   Print a JSON array of devices and battery levels\n"
                     L"--dump   Print every HID collection and device\n"
                     L"--report Open the \"Request support for a device\" window\n"
                     L"--demo   Show sample devices\n"
                     L"--quit   Quit a running instance",
-                    L"BatteryHub", MB_OK | MB_ICONINFORMATION);
+                    kAppName, MB_OK | MB_ICONINFORMATION);
         return 0;
     }
     int argc = 0;
@@ -1362,6 +1563,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, personal_profile::mutex);
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (!g_demo) ImportLegacyData();
 
     g_lightTaskbar = ReadLightTaskbar();
     ApplyMenuTheme(g_lightTaskbar);
@@ -1392,7 +1594,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_wantWidget = LoadWidgetMode();
     g_hideLastKnown = LoadHideLastKnown();
     g_showDisconnectedDevices = LoadShowDisconnectedDevices();
-    g_dimSleeping = LoadDimSleeping();
     g_recordHistory = LoadRecordHistory();
     g_widgetBackground = LoadWidgetBackground();
     g_brandColors = LoadBrandColors();

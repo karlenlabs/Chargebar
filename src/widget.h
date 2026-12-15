@@ -9,20 +9,23 @@
 #include "devices.h"
 
 struct WidgetItem {
+    std::wstring key;       // stable device key: lets the widget animate a device across updates
     DeviceKind kind = DeviceKind::Other;
     int  percent  = -1;     // -1 = unknown
     std::wstring text;      // shown instead of the percentage when set (coarse levels like "Low")
     bool charging = false;
     bool full     = false;  // on power and fully charged: a green check mark instead of the bolt
     bool dim      = false;  // asleep / stale value
-    bool low      = false;
+    bool low      = false;  // at or below the device's own low-battery threshold
+    bool alertOn  = true;   // low-battery notifications on for this device: only then the red pulses play
     bool bluetooth = false;  // picks the Bluetooth icon when the device type is unknown
     std::wstring label;      // tiny caption on the icon; set only when two devices of one kind are shown
     Accent accent  = Accent::None;  // brand color for the icon, its glow and the level bar
 };
 
 namespace widget {
-// Creates the widget on the primary taskbar. Clicks are reported by posting `clickMsg` to `notifyWnd`.
+// Creates the widget on the primary taskbar. Clicks are reported by posting `clickMsg` to `notifyWnd`
+// with wParam 0 for the left button and 1 for the right one; lParam is the strip window that was clicked.
 bool Create(HINSTANCE inst, HWND notifyWnd, UINT clickMsg, bool lightTheme);
 void Destroy();
 bool Alive();
@@ -32,6 +35,8 @@ void SetLightTheme(bool light);
 void SetBackground(bool on);
 // Icon above the percentage instead of beside it, when the taskbar is tall enough (kept across Create/Destroy).
 void SetStacked(bool on);
+// The Segoe Fluent Icons glyph the widget uses for a device.
+wchar_t DeviceGlyph(DeviceKind kind, bool bluetooth);
 // Which taskbars show the strip: L"all" (default), L"main", or the id of one other monitor from
 // OtherMonitors() (then only that monitor shows it). Kept across Create/Destroy.
 void SetMonitorChoice(const std::wstring& choice);

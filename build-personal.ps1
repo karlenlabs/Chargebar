@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.1.2',
+    [string]$Version = '1.2.3',
     [ValidateRange(1, 64)]
     [int]$Jobs = 8
 )
@@ -29,7 +29,7 @@ try {
         'CXX=g++'
         "VERSION=$Version"
         'CHANNEL=test'
-        'LDFLAGS=-municode -mwindows -static -s -Wl,--gc-sections -specs=.toolchain/batteryhub-app-manifest.specs'
+        'LDFLAGS=-municode -mwindows -static -s -Wl,--gc-sections -specs=res/batteryhub-app-manifest.specs'
     )
     & $make @makeArgs
     if ($LASTEXITCODE -ne 0) {

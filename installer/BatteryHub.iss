@@ -1,4 +1,4 @@
-; Inno Setup script for BatteryHub (https://jrsoftware.org/isinfo.php).
+; Inno Setup script for BatteryHub Personal, a personal build of BatteryHub (https://jrsoftware.org/isinfo.php).
 ; Per-user install by default: no administrator rights needed, installs to %LOCALAPPDATA%\Programs.
 ; Setup also offers "Install for all users" (Program Files, needs administrator rights).
 ; Build with installer\build-installer.ps1 (or: ISCC /DAppVersion=1.2.3 installer\BatteryHub.iss).
@@ -9,12 +9,13 @@
 #define Root ".."
 
 [Setup]
-AppId={{7E0B5C2A-3F4D-4C8E-9B61-2D5A8F1C4E93}
-AppName=BatteryHub
+; Own AppId, so this never installs over or uninstalls the original BatteryHub.
+AppId={{507DC1FD-28F4-449D-AD8A-D0003237C965}
+AppName=BatteryHub Personal
 AppVersion={#AppVersion}
-AppVerName=BatteryHub {#AppVersion}
+AppVerName=BatteryHub Personal {#AppVersion}
 AppPublisher=BatteryHub contributors
-DefaultDirName={autopf}\BatteryHub
+DefaultDirName={autopf}\BatteryHub Personal
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=lowest
@@ -23,17 +24,17 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#Root}\dist
-OutputBaseFilename=BatteryHub-Setup-{#AppVersion}
+OutputBaseFilename=BatteryHub-Personal-Setup-{#AppVersion}
 SetupIconFile={#Root}\res\app.ico
 UninstallDisplayIcon={app}\BatteryHub.exe
-UninstallDisplayName=BatteryHub
+UninstallDisplayName=BatteryHub Personal
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
 
 [Tasks]
-Name: "autostart"; Description: "Start BatteryHub when I sign in to Windows"
+Name: "autostart"; Description: "Start BatteryHub Personal when I sign in to Windows"
 
 [Files]
 Source: "{#Root}\BatteryHub.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -47,10 +48,10 @@ Type: files; Name: "{app}\WirelessBattery.exe"
 Type: files; Name: "{autoprograms}\Wireless Battery.lnk"
 
 [Icons]
-Name: "{autoprograms}\BatteryHub"; Filename: "{app}\BatteryHub.exe"
+Name: "{autoprograms}\BatteryHub Personal"; Filename: "{app}\BatteryHub.exe"
 
 [Run]
-Filename: "{app}\BatteryHub.exe"; Description: "Start BatteryHub now"; Flags: nowait postinstall skipifsilent; Check: not IsUpdate
+Filename: "{app}\BatteryHub.exe"; Description: "Start BatteryHub Personal now"; Flags: nowait postinstall skipifsilent; Check: not IsUpdate
 Filename: "https://ko-fi.com/krisgfx"; Description: "Enjoying BatteryHub? Support it on Ko-fi"; Flags: shellexec postinstall unchecked skipifsilent nowait runasoriginaluser
 
 [UninstallRun]
@@ -59,6 +60,8 @@ Filename: "{app}\BatteryHub.exe"; Parameters: "--quit"; Flags: runhidden waitunt
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunValue = 'BatteryHubPersonal';  { personal_profile::startupValue }
+  SettingsKey = 'Software\BatteryHubPersonal';  { personal_profile::settings }
 
 function IsUpdate(): Boolean;
 begin
@@ -80,7 +83,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if IsUpdate() and not QuitRunningApp() then
-    Result := 'BatteryHub could not close. Close it and try updating again.';
+    Result := 'BatteryHub Personal could not close. Close it and try updating again.';
 end;
 
 function InstalledRunValue(): String;
@@ -101,9 +104,9 @@ procedure RemoveOwnAutostart();
 var
   Value: String;
 begin
-  if RegQueryStringValue(HKCU, RunKey, 'WirelessBattery', Value) and
+  if RegQueryStringValue(HKCU, RunKey, RunValue, Value) and
      ((CompareText(Value, InstalledRunValue()) = 0) or (CompareText(Value, OldRunValue()) = 0)) then
-    RegDeleteValue(HKCU, RunKey, 'WirelessBattery');
+    RegDeleteValue(HKCU, RunKey, RunValue);
 end;
 
 { An entry that still starts the old exe of this copy now starts BatteryHub.exe (also on silent updates). }
@@ -111,8 +114,8 @@ procedure MigrateAutostart();
 var
   Value: String;
 begin
-  if RegQueryStringValue(HKCU, RunKey, 'WirelessBattery', Value) and (CompareText(Value, OldRunValue()) = 0) then
-    RegWriteStringValue(HKCU, RunKey, 'WirelessBattery', InstalledRunValue());
+  if RegQueryStringValue(HKCU, RunKey, RunValue, Value) and (CompareText(Value, OldRunValue()) = 0) then
+    RegWriteStringValue(HKCU, RunKey, RunValue, InstalledRunValue());
 end;
 
 { True if this account can create the chosen folder (or write to it if it already exists).
@@ -174,7 +177,7 @@ begin
   begin
     { Same value the app's own "Start with Windows" menu item writes, so the two stay in sync. }
     if WizardIsTaskSelected('autostart') then
-      RegWriteStringValue(HKCU, RunKey, 'WirelessBattery', InstalledRunValue())
+      RegWriteStringValue(HKCU, RunKey, RunValue, InstalledRunValue())
     else
       RemoveOwnAutostart();
   end;
@@ -185,6 +188,6 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     RemoveOwnAutostart();
-    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\WirelessBattery');
+    RegDeleteKeyIncludingSubkeys(HKCU, SettingsKey);
   end;
 end;

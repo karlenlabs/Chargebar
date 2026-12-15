@@ -3,6 +3,7 @@
 #include "update_apply.h"
 #include "update_signature.h"
 #include "i18n.h"
+#include "personal_profile.h"
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <shellapi.h>
@@ -15,8 +16,8 @@
 
 namespace updates {
 namespace {
-constexpr const wchar_t* Settings = L"Software\\WirelessBattery";
-constexpr const wchar_t* Cache = L"Software\\WirelessBattery\\Updates";
+constexpr const wchar_t* Settings = personal_profile::settings;
+constexpr const wchar_t* Cache = L"Software\\BatteryHubPersonal\\Updates";
 enum class Operation { Idle, Checking, Downloading, Installing };
 struct Result {
     ReleaseInfo release;
@@ -323,7 +324,7 @@ std::wstring DownloadRoot() {
     wchar_t local[32768];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, ARRAYSIZE(local));
     if (!n || n >= ARRAYSIZE(local)) return {};
-    std::wstring folder = std::wstring(local) + L"\\WirelessBattery";
+    std::wstring folder = std::wstring(local) + personal_profile::folder;
     for (const wchar_t* part : { L"", L"\\updates" }) {
         folder += part;
         if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return {};

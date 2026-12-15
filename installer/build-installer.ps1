@@ -38,12 +38,12 @@ Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item BatteryHub.exe, $hscExe, installer\THIRD_PARTY_NOTICES.txt $stage
 Copy-Item LICENSE (Join-Path $stage "LICENSE.txt")
-Compress-Archive -Path "$stage\*" -DestinationPath "dist\BatteryHub-$Version-portable.zip" -Force
+Compress-Archive -Path "$stage\*" -DestinationPath "dist\BatteryHub-Personal-$Version-portable.zip" -Force
 # Checksums of what the app can install or users download. The maintainer signs this file on their own
 # PC (scripts\sign-release.ps1) and uploads SHA256SUMS.txt.sig; the app only installs a signed setup.
 # sha256sum format with LF line ends, so `sha256sum -c SHA256SUMS.txt` also works.
-$sums = foreach ($name in "BatteryHub-Setup-$Version.exe", "BatteryHub-$Version-portable.zip") {
+$sums = foreach ($name in "BatteryHub-Personal-Setup-$Version.exe", "BatteryHub-Personal-$Version-portable.zip") {
     "$((Get-FileHash (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLower())  $name"
 }
 [IO.File]::WriteAllText((Join-Path $root 'dist\SHA256SUMS.txt'), (($sums -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
-Write-Host "Done: dist\BatteryHub-Setup-$Version.exe, dist\BatteryHub-$Version-portable.zip and dist\SHA256SUMS.txt"
+Write-Host "Done: dist\BatteryHub-Personal-Setup-$Version.exe, dist\BatteryHub-Personal-$Version-portable.zip and dist\SHA256SUMS.txt"

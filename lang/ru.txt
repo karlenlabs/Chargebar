@@ -5,7 +5,9 @@
 
 off / not connected = выключено / не подключено
 {percent}% (last known) = {percent}% (последнее известное)
-Received at {time} = Получено в {time}
+at {time} = в {time}
+yesterday at {time} = вчера в {time}
+{date} at {time} = {date} в {time}
 unknown = неизвестно
 charging = заряжается
 asleep = в спящем режиме
@@ -202,3 +204,10 @@ BatteryHub could not reopen. Please start it manually or repair the installation
 BatteryHub is up to date. = Установлена последняя версия BatteryHub.
 BatteryHub update = Обновление BatteryHub
 BatteryHub will close briefly while the update is installed. = BatteryHub ненадолго закроется на время установки обновления.
+
+# BatteryHub Personal: widget panel
+Settings = Параметры
+{time} left = осталось {time}
+Fully charged = Заряжено
+{name} is fully charged = {name}: заряжено полностью
+Charge soon = Скоро разрядится

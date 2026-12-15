@@ -10,6 +10,9 @@
 # Menus, status and notifications
 off / not connected = 
 {percent}% (last known) = 
+at {time} = 
+yesterday at {time} = 
+{date} at {time} = 
 unknown = 
 charging = 
 fully charged = 
@@ -214,3 +217,10 @@ BatteryHub could not reopen. Please start it manually or repair the installation
 BatteryHub is up to date. = 
 BatteryHub update = 
 BatteryHub will close briefly while the update is installed. = 
+
+# BatteryHub Personal: widget panel
+Settings = 
+{time} left = 
+Fully charged = 
+{name} is fully charged = 
+Charge soon = 

@@ -107,7 +107,7 @@ void Load() {
     if (data != g_store.Serialize()) Rewrite(); // remove expired/malformed/incomplete records at startup
 }
 
-std::vector<Sample> DemoSamples(int64_t now) {
+std::vector<Sample> DemoSamples(int64_t now, const std::wstring& key) {
     // Only for --demo UI previews, never added to g_store or persisted.
     std::vector<Sample> points;
     const int64_t start = now - 30 * kSecondsPerDay;
@@ -116,7 +116,7 @@ std::vector<Sample> DemoSamples(int64_t now) {
         const bool charging = cycleHour >= 108 && cycleHour <= 114;
         int pct = cycleHour < 108 ? 96 - cycleHour / 2 :
                   cycleHour == 108 ? 60 : cycleHour == 111 ? 78 : 96;
-        points.push_back({g_key, start + static_cast<int64_t>(i) * 3600, pct, charging});
+        points.push_back({key, start + static_cast<int64_t>(i) * 3600, pct, charging});
     }
     return points;
 }
@@ -124,7 +124,7 @@ std::vector<Sample> DemoSamples(int64_t now) {
 std::vector<Sample> Visible(int64_t now) {
     const int64_t since = now - static_cast<int64_t>(g_days) * kSecondsPerDay;
     if (!g_demo) return g_store.For(g_key, since, now);
-    auto points = DemoSamples(now);
+    auto points = DemoSamples(now, g_key);
     points.erase(std::remove_if(points.begin(), points.end(), [since](const Sample& s) {
         return s.timestamp < since;
     }), points.end());
@@ -296,7 +296,7 @@ void Paint(HWND w) {
     const int64_t now = UtcNow();
     const auto points = Visible(now);
     const Stats stats = Summarize(points);
-    const auto forecastPoints = g_demo ? DemoSamples(now) : g_store.For(g_key, now - kRetentionSeconds, now);
+    const auto forecastPoints = g_demo ? DemoSamples(now, g_key) : g_store.For(g_key, now - kRetentionSeconds, now);
     const RuntimeEstimate forecast = EstimateRuntime(forecastPoints, now);
 
     // Headline and a separate subtitle row: they never overlap statistic cards.
@@ -599,5 +599,27 @@ void Show(HWND owner, const std::wstring& key, const std::wstring& displayName) 
     UpdateWindow(g_view);
     SetForegroundWindow(g_view);
     (void)owner; // viewer is independent of the hidden tray message window
+}
+
+std::vector<std::pair<int64_t, int>> Recent(const std::wstring& key, int hours) {
+    const int64_t now = UtcNow(), since = now - static_cast<int64_t>(hours) * 3600;
+    std::vector<Sample> points = g_demo ? DemoSamples(now, key) : g_store.For(key, since, now);
+    std::vector<std::pair<int64_t, int>> out;
+    for (const auto& p : points)
+        if (p.timestamp >= since && p.timestamp <= now) out.push_back({ p.timestamp, p.percent });
+    return out;
+}
+
+double RemainingHours(const std::wstring& key) {
+    const int64_t now = UtcNow();
+    const auto points = g_demo ? DemoSamples(now, key) : g_store.For(key, now - kRetentionSeconds, now);
+    const RuntimeEstimate forecast = EstimateRuntime(points, now);
+    return forecast.state == RuntimeState::Ready ? forecast.hoursRemaining : -1.0;
+}
+
+std::wstring RemainingText(const std::wstring& key) {
+    const double hours = RemainingHours(key);
+    if (hours < 0) return L"";
+    return TF(L"{time} left", { { L"time", FormatRemaining(hours) } });
 }
 } // namespace battery_history
