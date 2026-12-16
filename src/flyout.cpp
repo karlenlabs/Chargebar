@@ -13,7 +13,7 @@ namespace {
 constexpr wchar_t kClass[] = L"BatteryHubPersonalFlyout";
 constexpr UINT_PTR kShowTimer = 1;
 constexpr int kShowMs = 160;
-constexpr int kWidth = 360, kRowH = 60, kPad = 6, kFooterH = 48;  // in 96-DPI pixels
+constexpr int kWidth = 420, kRowH = 60, kPad = 6, kFooterH = 48;  // in 96-DPI pixels
 constexpr wchar_t kRefreshGlyph = 0xE72C, kSettingsGlyph = 0xE713;
 
 HWND g_wnd, g_owner;
@@ -170,7 +170,7 @@ void PaintTo(HDC target) {
     if (g_hover == kHoverRefresh || g_hover == kHoverSettings)
         px.RoundRect(FooterButton(g_hover == kHoverSettings, w, h), S(6), pal.hover, g_light ? 10 : 15);
     for (int x = 0; x < w; x++) px.Blend(x, h - S(kFooterH), pal.line, 255);
-    const int valueW = S(52), graphW = S(72);
+    const int valueW = S(52), graphW = S(64);
     for (int i = 0; i < (int)g_rows.size(); i++) {
         const FlyoutRow& r = g_rows[i];
         RECT row = RowRect(i, w);
