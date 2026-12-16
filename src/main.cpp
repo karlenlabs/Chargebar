@@ -24,6 +24,7 @@
 #include "devices.h"
 #include "battery_history.h"
 #include "flyout.h"
+#include "device_prefs.h"
 #include "i18n.h"
 #include "json_output.h"
 #include "labels.h"
@@ -192,6 +193,15 @@ void OnBluetoothDeviceChange(HWND window, WPARAM change, const DEV_BROADCAST_HDR
         SetTimer(window, TIMER_BT_REFRESH, 600, nullptr);
         SetTimer(window, TIMER_BT_RETRY, 2500, nullptr);
     }
+}
+
+// The original's device layer also reports devices it sees but cannot read ("unsupported"), for its menu.
+// Chargebar shows only devices with a battery reading, so those are dropped here.
+std::vector<DeviceStatus> PollSupportedDevices() {
+    std::vector<DeviceStatus> all = PollAllDevices(), out;
+    for (auto& s : all)
+        if (!s.unsupported) out.push_back(std::move(s));
+    return out;
 }
 
 // One-time import from the original BatteryHub: settings, device names, alert levels and battery history.
@@ -1362,7 +1372,7 @@ DWORD WINAPI Worker(LPVOID) {
     size_t startupPoll = 0;
     HANDLE events[2] = { g_stopEvt, g_refreshEvt };
     for (;;) {
-        auto* v = new std::vector<DeviceStatus>(g_demo ? DemoDevices() : PollAllDevices());
+        auto* v = new std::vector<DeviceStatus>(g_demo ? DemoDevices() : PollSupportedDevices());
         if (!PostMessageW(g_hwnd, WM_RESULTS, 0, (LPARAM)v)) delete v;
         DWORD delay = g_pollIntervalMs;
         if (startupPoll < ARRAYSIZE(startupPollDelays)) delay = startupPollDelays[startupPoll++];
@@ -1491,7 +1501,7 @@ int ListToConsole(bool dump) {
         }
         return 0;
     }
-    auto list = PollAllDevices();
+    auto list = PollSupportedDevices();
     if (list.empty()) write(L"No devices with battery info found.\n");
     for (auto& s : list) {
         Accent accent = BrandOf(s);
@@ -1518,7 +1528,7 @@ int ListJson() {
         if (AttachConsole(ATTACH_PARENT_PROCESS))
             out = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     }
-    std::string text = DevicesToJson(PollAllDevices());  // UTF-8
+    std::string text = DevicesToJson(PollSupportedDevices());  // UTF-8
     if (out && out != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
         WriteFile(out, text.data(), (DWORD)text.size(), &written, nullptr);
@@ -1626,6 +1636,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     LoadOrder();
     LoadAliases();
     LoadAlertThresholds();
+    device_prefs::Load();  // per-device driver choices (e.g. the G435 audio reading mode)
     battery_history::Initialize(g_demo);
     Reconcile();
     UpdatePlaceholder();  // something to click on until the first poll finishes
@@ -1644,6 +1655,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     if (radioInterfaceNotify) UnregisterDeviceNotification(radioInterfaceNotify);
     for (const auto& radio : g_radioNotifications) CloseRadioNotification(radio);
     if (g_worker) CloseHandle(g_worker);
+    ShutdownDevices();  // drivers that keep a session open (e.g. AirPods) close it cleanly
     ReleaseMutex(mutex);
     return 0;
 }

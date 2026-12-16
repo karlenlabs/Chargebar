@@ -549,6 +549,8 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
+std::set<std::wstring> g_keysAtStartup;  // see KeysAtStartup()
+
 void Initialize(bool demo) {
     g_demo = demo;
     g_store = Store{};
@@ -557,7 +559,11 @@ void Initialize(bool demo) {
         g_file = HistoryPath();
         Load();
     }
+    g_keysAtStartup.clear();
+    for (const auto& s : g_store.samples) g_keysAtStartup.insert(s.key);
 }
+
+const std::set<std::wstring>& KeysAtStartup() { return g_keysAtStartup; }
 
 void Observe(const std::wstring& key, int percent, bool charging) {
     if (g_demo) return;
